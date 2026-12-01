@@ -218,6 +218,14 @@ def compress(
         console.print("[yellow]No images found to process[/yellow]")
         return
 
+    # Папка назначения внутри обрабатываемого дерева не сканируется повторно:
+    # иначе второй прогон пережимал бы собственные копии ещё раз
+    if output_dir and not replace and not dry_run:
+        out_prefix = os.path.normcase(os.path.abspath(output_dir)) + os.sep
+        files = [f for f in files
+                 if not os.path.normcase(os.path.abspath(f.path)).startswith(out_prefix)]
+        stats.total = len(files)
+
     console.print(f"[dim]Found {stats.total} images[/dim]")
     console.print()
 
@@ -462,6 +470,15 @@ def _run_compression(
                             CompressionResult(False, file_info.size, 0),
                             skipped=True,
                             reason=skip_reason,
+                        )
+                    elif result and result.success and result.saved_path is None:
+                        # успешно, но без новой копии: маркер неэффективного сжатия
+                        # или копия уже существует — это пропуск, а не сжатие
+                        console.print(f"  [yellow]-[/yellow] {file_info.name}: {result.message}")
+                        stats.add_result(
+                            CompressionResult(False, file_info.size, 0),
+                            skipped=True,
+                            reason=result.message,
                         )
                     elif result and result.success and result.saved_path:
                         saved_percent = result.size_reduction

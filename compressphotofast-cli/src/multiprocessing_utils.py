@@ -382,6 +382,14 @@ def process_single_file(
                 # Error during checking - log but try to process anyway
                 skip_reason = f"Check error: {str(e)}"
 
+        # Режим копий: точное имя копии уже занято — повторный запуск не плодит
+        # _compressed_1 и т.д. (как hasCompressedVersionName в Android)
+        if should_process and not replace and ImageCompressor.compressed_version_exists_for(
+            file_info.path, output_dir
+        ):
+            should_process = False
+            skip_reason = "Compressed version exists"
+
         # Process the file if needed
         if should_process:
             try:

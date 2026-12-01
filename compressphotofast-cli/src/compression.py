@@ -1,11 +1,10 @@
 import os
-import shutil
+import re
 import time
 import logging
 from typing import Tuple, Optional, Dict
 from PIL import Image
 import io
-import piexif
 
 logger = logging.getLogger(__name__)
 
@@ -15,8 +14,10 @@ from .constants import (
     MIN_BYTES_SAVING,
     MIN_COMPRESSION_RATIO,
     SUPPORTED_EXTENSIONS,
+    APP_DIRECTORY,
 )
 from .exif_handler import ExifHandler
+from . import jpeg_metadata as jm
 
 # Попытка инициализации поддержки HEIC
 try:
@@ -160,6 +161,7 @@ class ImageCompressor:
                     return None
 
                 return CompressionResult(True, original_size, compressed_size)
+
         except Exception as e:
             logger.error(f"Error testing compression: {e}")
             return None
@@ -179,6 +181,73 @@ class ImageCompressor:
             and bytes_saving >= MIN_BYTES_SAVING
         )
 
+    # ------------------------------------------------- метаданные копии
+
+    @staticmethod
+    def _heic_source_segments(file_path: str) -> list:
+        """
+        Не-EXIF метаданные HEIC как JPEG-сегменты: ICC-профиль (APP2,
+        частями по 64 КБ) и XMP (APP1). Переносятся в JPEG-копию.
+        """
+        segments = []
+        try:
+            with Image.open(file_path) as img:
+                icc = img.info.get("icc_profile")
+                xmp = img.info.get("xmp")
+        except Exception as e:
+            logger.debug(f"Метаданные HEIC не прочитаны {file_path}: {e}")
+            return segments
+        if icc:
+            chunks = [icc[i:i + (jm.MAX_APP_PAYLOAD - len(jm.ICC_HEADER))]
+                      for i in range(0, len(icc), jm.MAX_APP_PAYLOAD - len(jm.ICC_HEADER))]
+            for i, chunk in enumerate(chunks, 1):
+                segments.append((0xE2, jm.ICC_HEADER + bytes([i, len(chunks)]) + chunk))
+        if xmp:
+            header = b"http://ns.adobe.com/xap/1.0/\x00"
+            if len(header) + len(xmp) <= jm.MAX_APP_PAYLOAD:
+                segments.append((0xE1, header + xmp))
+        return segments
+
+    @staticmethod
+    def _source_metadata(file_path: str, source_is_heic: bool) -> Tuple[str, list]:
+        """(контейнер 'JPEG'|'PNG', метаданные исходника для переноса в копию)."""
+        if source_is_heic:
+            return "JPEG", ImageCompressor._heic_source_segments(file_path)
+        data = jm.read_bytes(file_path)
+        if data.startswith(jm.PNG_SIGNATURE):
+            return "PNG", jm.png_chunks(data) or []
+        header = jm.jpeg_header(data)
+        if header is None:
+            raise jm.MetadataError("broken JPEG structure")
+        return "JPEG", header[0]
+
+    @staticmethod
+    def _splice(dst_data: bytes, container: str, source_meta: list, tiff: Optional[bytes]
+                ) -> bytes:
+        if container == "PNG":
+            return jm.splice_png_metadata(dst_data, source_meta, tiff)
+        return jm.splice_jpeg_metadata(dst_data, source_meta, tiff)
+
+    @staticmethod
+    def _output_tiff(source_tiff: Optional[bytes], source_mtime: Optional[float],
+                     heic_marker: Optional[dict] = None) -> Optional[bytes]:
+        """
+        EXIF копии: исходный TIFF-блок плюс даты из mtime, если дат нет
+        (гарантия дат в копии), плюс маркер для конвертированного HEIC.
+        """
+        changes: Dict[str, Dict[int, tuple]] = {"0th": {}, "Exif": {}}
+        if source_mtime is not None and not jm.has_any_date(source_tiff):
+            date_str = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(source_mtime))
+            changes["0th"][jm.T_DATETIME] = jm.ascii_value(date_str)
+            changes["Exif"][jm.T_DATETIME_DIGITIZED] = jm.ascii_value(date_str)
+        if heic_marker is not None:
+            changes["Exif"][jm.T_USERCOMMENT] = jm.undefined_value(
+                heic_marker["text"].encode("utf-8")
+            )
+        if not any(changes.values()):
+            return source_tiff
+        return jm.strip_exif_prefix(jm.build_exif(source_tiff, changes))
+
     @staticmethod
     def compress_image(
         file_path: str,
@@ -186,6 +255,24 @@ class ImageCompressor:
         output_path: Optional[str] = None,
         preserve_exif: bool = True,
     ) -> CompressionResult:
+        """
+        Сжатие файла.
+
+        output_path задан — создаётся копия. Не задан — перезапись оригинала,
+        но всегда через временный файл: оригинал заменяется (os.replace) только
+        после успешного кодирования и сверки метаданных.
+
+        Метаданные копии: EXIF исходника (без перестройки — неизвестные теги,
+        MakerNote, превью сохраняются), добавленные даты при их отсутствии и
+        все прочие сегменты JPEG (ICC, XMP, IPTC, JFIF, комментарии) / чанки
+        PNG (текст, gAMA, pHYs…). После записи результат перечитывается и
+        сверяется с исходником по всем IFD; потеря любого тега — копия
+        удаляется, исходник не тронут, результат FAILED.
+
+        Неэффективное сжатие (кроме HEIC): копия не создаётся, в оригинал
+        атомарно пишется маркер пропуска (меняется только APP1-Exif/eXIf).
+        """
+        target: Optional[str] = None
         try:
             if not ImageCompressor.is_supported_file(file_path):
                 ext = os.path.splitext(file_path)[1].lower()
@@ -202,80 +289,101 @@ class ImageCompressor:
                 )
 
             original_size = ImageCompressor.get_file_size(file_path)
-            # mtime исходника захватывается до любых записей: в replace-режиме
-            # файл переписывается, а бэкфилл дат в копии должен идти от исходника
             try:
                 source_mtime = os.path.getmtime(file_path)
             except OSError:
                 source_mtime = None
-            # HEIC определяется по исходному расширению: в replace-режиме file_path
-            # может быть перезаписан JPEG-контентом до проверки эффективности
+            # HEIC определяется по исходному расширению: при перезаписи file_path
+            # может стать JPEG-контентом до проверки эффективности
             source_is_heic = ExifHandler.is_heic_file(file_path)
+
+            # EXIF и метаданные контейнера исходника читаются до любой записи.
+            # Нечитаемая структура — отказ: файл не трогаем.
+            try:
+                source_tiff = ExifHandler.read_tiff(file_path)
+                # сырой блок ещё не разобран: битый EXIF должен проявиться здесь
+                if source_tiff is not None:
+                    jm.raw_ifds(source_tiff)
+                container, source_meta = ImageCompressor._source_metadata(
+                    file_path, source_is_heic
+                )
+            except jm.MetadataError as e:
+                return CompressionResult(
+                    False, original_size, 0, None,
+                    f"Metadata unreadable; file left untouched: {e}"
+                )
+
+            in_place = output_path is None
+            target = file_path + jm.TMP_SUFFIX if in_place else output_path
 
             with Image.open(file_path) as img:
                 format = img.format or "JPEG"
                 if format.upper() in ["HEIC", "HEIF"]:
                     format = "JPEG"
-
-                if output_path is None:
-                    output_path = file_path
-
                 img_copy = img.copy()
-
-                # Read EXIF from source before compression
-                source_exif = None
-                if preserve_exif:
-                    source_exif = ExifHandler.read_exif_data(file_path)
-
-                # Prepare EXIF bytes for initial save: без EXIF-словаря строится
-                # пустой с бэкфиллом дат от mtime исходника (гарантия дат в копии)
-                exif_bytes = None
-                if preserve_exif:
-                    exif_dict = source_exif if source_exif else {"0th": {}, "Exif": {}}
-                    if source_mtime is not None:
-                        try:
-                            ExifHandler._backfill_missing_dates(exif_dict, source_mtime)
-                        except Exception:
-                            pass
-                    try:
-                        exif_bytes = piexif.dump(exif_dict)
-                    except Exception:
-                        exif_bytes = None
-
-                # Save with EXIF for JPEG and PNG (eXIf-чанк), без для прочих форматов
                 if format.upper() == "JPEG":
-                    if exif_bytes:
-                        img_copy.save(
-                            output_path, format="JPEG", quality=quality, optimize=True, exif=exif_bytes
-                        )
-                    else:
-                        img_copy.save(
-                            output_path, format="JPEG", quality=quality, optimize=True
-                        )
-                elif format.upper() == "PNG":
-                    save_kwargs = {"optimize": True}
-                    if exif_bytes:
-                        save_kwargs["exif"] = exif_bytes
-                    img_copy.save(output_path, format="PNG", **save_kwargs)
+                    img_copy.save(target, format="JPEG", quality=quality, optimize=True)
                 else:
-                    img_copy.save(
-                        output_path, format=format, quality=quality, optimize=True
-                    )
+                    img_copy.save(target, format="PNG", optimize=True)
 
-            compressed_size = ImageCompressor.get_file_size(output_path)
-
-            # Конвертированный HEIC получает стандартный EXIF-маркер сжатия
-            # (UserComment), как artifact в Android. JPEG/PNG/WebP — без маркера
-            # на success-пути (поведение не меняется).
+            # Маркер конвертированного HEIC: поле size — точная длина файла,
+            # поэтому рендер дважды (поля фиксированной ширины)
+            heic_marker = None
             if source_is_heic:
-                ExifHandler.add_compression_marker(
-                    output_path,
-                    quality,
-                    source_exif,
-                    original_size=original_size,
-                    date_source_mtime=source_mtime,
+                heic_marker = {
+                    "quality": quality,
+                    "timestamp": int(time.time() * 1000),
+                    "orig_size": original_size,
+                    "mtime": source_mtime,
+                }
+
+            def render(marker_text: Optional[str]) -> bytes:
+                tiff = None
+                if preserve_exif:
+                    marker = None
+                    if heic_marker is not None and marker_text is not None:
+                        marker = {"text": marker_text}
+                    tiff = ImageCompressor._output_tiff(
+                        source_tiff if preserve_exif else None, source_mtime, marker
+                    )
+                return ImageCompressor._splice(
+                    jm.read_bytes(target), container, source_meta, tiff
                 )
-                compressed_size = ImageCompressor.get_file_size(output_path)
+
+            if heic_marker is not None:
+                stub = ExifHandler._build_marker(
+                    heic_marker["quality"], heic_marker["timestamp"], 0, heic_marker["orig_size"]
+                )
+                size = len(render(stub))
+                heic_marker["text"] = ExifHandler._build_marker(
+                    heic_marker["quality"], heic_marker["timestamp"], size,
+                    heic_marker["orig_size"]
+                )
+            new_data = render(heic_marker["text"] if heic_marker else None)
+
+            # Сверка: все теги исходника на месте (кроме разрешённых изменений)
+            lost = []
+            if preserve_exif:
+                allowed = set()
+                if heic_marker is not None:
+                    allowed.add(("Exif", jm.T_USERCOMMENT))
+                try:
+                    lost = ExifHandler.lost_tags(
+                        source_tiff, jm.find_exif_tiff(new_data), allowed
+                    )
+                except jm.MetadataError as e:
+                    lost = [f"unreadable output: {e}"]
+            if lost:
+                _remove_quietly(target)
+                return CompressionResult(
+                    False, original_size, 0, None,
+                    "Metadata not preserved; output discarded: " + ", ".join(lost[:10]),
+                    metadata_preserved=False,
+                )
+
+            compressed_size = len(new_data)
+            with open(target, "wb") as f:
+                f.write(new_data)
 
             # HEIC всегда конвертируется в JPEG: проверка 30%/10 КБ к нему
             # не применяется (соответствует CompressImageUseCase в Android).
@@ -283,67 +391,84 @@ class ImageCompressor:
             if not source_is_heic and not ImageCompressor.is_compression_efficient(
                 original_size, compressed_size
             ):
-                if output_path != file_path:
-                    try:
-                        os.remove(output_path)
-                    except OSError:
-                        pass
-                # Add marker for inefficient compression, preserving all source metadata
-                ExifHandler.add_compression_marker(file_path, 99, source_exif)
-                if format.upper() == "PNG":
+                _remove_quietly(target)
+                # Маркер неэффективного сжатия; все прочие метаданные не трогаются
+                ok = ExifHandler.add_compression_marker(
+                    file_path, 99, original_size=original_size, date_source_mtime=source_mtime
+                )
+                if not ok:
                     return CompressionResult(
-                        True,
-                        original_size,
-                        compressed_size,
-                        None,
-                        "Compression not efficient (marker added to original)",
-                        metadata_preserved=False,
+                        False, original_size, 0, None,
+                        "Compression not efficient; skip marker not written, file untouched"
                     )
-                else:
-                    return CompressionResult(
-                        True,
-                        original_size,
-                        compressed_size,
-                        None,
-                        "Compression not efficient (marker added with metadata)",
-                        metadata_preserved=(source_exif is not None),
-                    )
+                return CompressionResult(
+                    True,
+                    original_size,
+                    compressed_size,
+                    None,
+                    "Compression not efficient (marker added to original)",
+                    metadata_preserved=ExifHandler.lost_tags(
+                        source_tiff, ExifHandler.read_tiff(file_path), {("Exif", jm.T_USERCOMMENT)}
+                    ) == [],
+                )
 
-            # Validate metadata preservation
-            metadata_preserved = True
+            if in_place:
+                # атомарная замена оригинала уже сверенным результатом
+                os.replace(target, file_path)
+                if source_mtime is not None:
+                    os.utime(file_path, (source_mtime, source_mtime))
+                saved_path = file_path
+            else:
+                saved_path = target
+
             metadata_details = None
-            if preserve_exif and format.upper() == "JPEG":
-                if source_exif is not None:
-                    try:
-                        metadata_details = ExifHandler.validate_exif_preservation(file_path, output_path)
-                        # Check if any critical tags were lost
-                        critical_tags = ["Make", "Model", "DateTimeOriginal", "FNumber", "ExposureTime"]
-                        lost_tags = [tag for tag in critical_tags
-                                     if tag in metadata_details and
-                                     metadata_details[tag][0] and not metadata_details[tag][1]]
-                        if lost_tags:
-                            metadata_preserved = False
-                    except Exception:
-                        metadata_preserved = True
-                else:
-                    metadata_preserved = True
-            elif format.upper() == "PNG":
-                # EXIF записан в eXIf-чанк (Pillow >= 10)
-                metadata_preserved = exif_bytes is not None
+            try:
+                metadata_details = ExifHandler.validate_exif_preservation(file_path, saved_path)
+            except jm.MetadataError:
                 metadata_details = None
-
             return CompressionResult(
                 True,
                 original_size,
                 compressed_size,
-                output_path,
-                f"Compressed successfully" if metadata_preserved else "Compressed with metadata loss",
-                metadata_preserved=metadata_preserved,
+                saved_path,
+                "Compressed successfully",
+                metadata_preserved=True,
                 metadata_details=metadata_details,
             )
         except Exception as e:
+            # недописанный результат (временный файл или копия) убирается; оригинал не тронут
+            if target is not None and target != file_path:
+                _remove_quietly(target)
             return CompressionResult(False, 0, 0, None, f"Error: {str(e)}")
 
+    @staticmethod
+    def compressed_version_exists(output_dir: str, clean_name: str, output_ext: str) -> bool:
+        """
+        Точное имя копии (основа + _compressed + опц. _N + расширение) уже есть
+        в папке назначения — повторный запуск не создаёт _compressed_1 и т.д.
+        (как hasCompressedVersionName в Android; префиксное совпадение запрещено).
+        """
+        try:
+            names = os.listdir(output_dir)
+        except OSError:
+            return False
+        pattern = re.compile(
+            re.escape(clean_name) + r"_compressed(?:_\d+)?" + re.escape(output_ext) + r"$",
+            re.IGNORECASE,
+        )
+        return any(pattern.match(name) for name in names)
+
+    @staticmethod
+    def compressed_version_exists_for(file_path: str, output_dir: Optional[str]) -> bool:
+        """Копия этого файла уже лежит в папке назначения (режим копий)."""
+        if output_dir is None:
+            output_dir = os.path.join(os.path.dirname(file_path), APP_DIRECTORY)
+        base_name = os.path.basename(file_path)
+        _, last_ext = os.path.splitext(base_name)
+        output_ext = ".jpg" if last_ext.lower() in {".heic", ".heif"} else last_ext
+        return ImageCompressor.compressed_version_exists(
+            output_dir, clean_double_extensions(base_name), output_ext
+        )
 
     @staticmethod
     def compress_image_safe(
@@ -355,94 +480,74 @@ class ImageCompressor:
         original_size = ImageCompressor.get_file_size(file_path)
 
         if replace_mode:
-            backup_path = file_path + ".bak"
-
-            try:
-                # Create backup before compression
-                try:
-                    shutil.copy2(file_path, backup_path)
-                except (IOError, OSError) as e:
-                    return CompressionResult(
-                        False, original_size, 0, None,
-                        f"Failed to create backup: {e}"
-                    )
-
-                result = ImageCompressor.compress_image(
-                    file_path, quality, file_path, preserve_exif=True
-                )
-
-                if not result.success or result.saved_path is None:
-                    try:
-                        shutil.move(backup_path, file_path)
-                    except (IOError, OSError):
-                        pass
-                    # Skip-marker после restore из backup
-                    if result.success and "not efficient" in result.message.lower():
-                        source_exif = ExifHandler.read_exif_data(file_path)
-                        ExifHandler.add_compression_marker(file_path, 99, source_exif)
-                    return result
-                else:
-                    # Preserve file dates BEFORE removing backup
-                    ExifHandler.preserve_file_dates(backup_path, file_path)
-                    try:
-                        os.remove(backup_path)
-                    except OSError:
-                        pass
-                    return result
-
-            except Exception as e:
-                return CompressionResult(
-                    False, original_size, 0, None,
-                    f"Compression failed: {e}"
-                )
-        else:
-            if output_dir is None:
-                base_dir = os.path.dirname(file_path)
-                output_dir = os.path.join(base_dir, "CompressPhotoFast")
-
-            os.makedirs(output_dir, exist_ok=True)
-
-            base_name = os.path.basename(file_path)
-
-            # Сначала очищаем двойные расширения
-            clean_name = clean_double_extensions(base_name)
-
-            # Определяем расширение для сохранения
-            # HEIC/HEIF файлы всегда конвертируются в JPEG
-            _, last_ext = os.path.splitext(base_name)
-            if last_ext.lower() in {".heic", ".heif"}:
-                output_ext = ".jpg"
-            else:
-                output_ext = last_ext
-
-            output_name = f"{clean_name}_compressed{output_ext}"
-            output_path = os.path.join(output_dir, output_name)
-
-            # Process-safe filename generation with retry logic
-            max_attempts = 100
-            counter = 1
-
-            for attempt in range(max_attempts):
-                if not os.path.exists(output_path):
-                    break
-
-                # Используем то же расширение output_ext, что определено выше
-                output_name = f"{clean_name}_compressed_{counter}{output_ext}"
-                output_path = os.path.join(output_dir, output_name)
-                counter += 1
-
-            # Check if we exhausted all attempts
-            if os.path.exists(output_path):
-                return CompressionResult(
-                    False, original_size, 0, None,
-                    "Failed to generate unique filename after 100 attempts"
-                )
-
-            result = ImageCompressor.compress_image(
-                file_path, quality, output_path, preserve_exif=True
+            # Перезапись через временный файл внутри compress_image: оригинал
+            # не открывается на запись до успешной сверки, .bak не нужен
+            return ImageCompressor.compress_image(
+                file_path, quality, None, preserve_exif=True
             )
 
-            if result.success and result.saved_path:
-                ExifHandler.preserve_file_dates(file_path, output_path)
+        if output_dir is None:
+            base_dir = os.path.dirname(file_path)
+            output_dir = os.path.join(base_dir, APP_DIRECTORY)
 
-            return result
+        os.makedirs(output_dir, exist_ok=True)
+
+        base_name = os.path.basename(file_path)
+
+        # Сначала очищаем двойные расширения
+        clean_name = clean_double_extensions(base_name)
+
+        # Определяем расширение для сохранения
+        # HEIC/HEIF файлы всегда конвертируются в JPEG
+        _, last_ext = os.path.splitext(base_name)
+        if last_ext.lower() in {".heic", ".heif"}:
+            output_ext = ".jpg"
+        else:
+            output_ext = last_ext
+
+        # Копия этого файла уже есть — повторный запуск её не дублирует
+        if ImageCompressor.compressed_version_exists(output_dir, clean_name, output_ext):
+            return CompressionResult(
+                True, original_size, original_size, None, "Compressed version already exists"
+            )
+
+        output_name = f"{clean_name}_compressed{output_ext}"
+        output_path = os.path.join(output_dir, output_name)
+
+        # Process-safe filename generation with retry logic
+        max_attempts = 100
+        counter = 1
+
+        for attempt in range(max_attempts):
+            if not os.path.exists(output_path):
+                break
+
+            # Используем то же расширение output_ext, что определено выше
+            output_name = f"{clean_name}_compressed_{counter}{output_ext}"
+            output_path = os.path.join(output_dir, output_name)
+            counter += 1
+
+        # Check if we exhausted all attempts
+        if os.path.exists(output_path):
+            return CompressionResult(
+                False, original_size, 0, None,
+                "Failed to generate unique filename after 100 attempts"
+            )
+
+        result = ImageCompressor.compress_image(
+            file_path, quality, output_path, preserve_exif=True
+        )
+
+        if result.success and result.saved_path:
+            ExifHandler.preserve_file_dates(file_path, output_path)
+
+        return result
+
+
+def _remove_quietly(path: Optional[str]) -> None:
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass

@@ -1,13 +1,13 @@
-import io
 import os
 import re
 import logging
-import shutil
-import piexif
 from datetime import datetime
 from typing import Tuple, Dict, Optional, Any
+
+import piexif
 from PIL import Image
 
+from . import jpeg_metadata as jm
 from .constants import (
     EXIF_COMPRESSION_MARKER,
     MARKER_SIZE_TOLERANCE_BYTES,
@@ -31,6 +31,16 @@ def has_heic_compressed_suffix(file_name: Optional[str]) -> bool:
 
 
 class ExifHandler:
+    """
+    Чтение EXIF и запись маркера/дат.
+
+    Запись никогда не пересобирает EXIF через piexif (load -> dump теряет
+    неизвестные теги, теги «не в своём» IFD и APP-сегменты превью) и не
+    использует piexif.insert (удаляет из JPEG всё, кроме EXIF). Изменения
+    дописываются к исходному TIFF-блоку (jpeg_metadata.build_exif), в файле
+    меняется только APP1-Exif (JPEG) или чанк eXIf (PNG), запись атомарна.
+    """
+
     EXIF_TAGS_TO_COPY = [
         "DateTimeOriginal",
         "DateTime",
@@ -75,6 +85,8 @@ class ExifHandler:
         "GPSTimeStamp",
     ]
 
+    # ----------------------------------------------------------- форматы
+
     @staticmethod
     def is_heic_file(file_path: str) -> bool:
         """HEIC/HEIF по расширению имени (аналог isHeicFile в Android ExifUtil)."""
@@ -110,57 +122,79 @@ class ExifHandler:
             logger.warning(f"Не удалось переименовать HEIC-файл {file_path}: {e}")
             return False
 
-    @staticmethod
-    def read_exif_data(file_path: str) -> Optional[Dict[str, Any]]:
-        return ExifHandler._load_exif_dict(file_path)
+    # ----------------------------------------------------------- чтение
 
     @staticmethod
-    def _load_exif_dict(file_path: str) -> Optional[Dict[str, Any]]:
+    def read_heic_tiff(file_path: str) -> Optional[bytes]:
         """
-        Загружает EXIF-словарь файла. Для PNG piexif.load по пути молча
-        не работает (piexif читает только JPEG), поэтому eXIf-чанк читается
-        через Pillow, а разбор выполняется piexif.load по байтам в памяти.
+        TIFF-блок EXIF из HEIC через pillow-heif; None — EXIF нет/не прочитан.
+
+        pillow-heif при чтении сбрасывает EXIF Orientation в 1 (исходное
+        значение кладёт в info["original_orientation"]), пиксели не поворачивает.
+        Тег восстанавливается, иначе JPEG-копия вертикальных снимков
+        теряла бы ориентацию.
         """
         try:
-            if os.path.splitext(file_path)[1].lower() == ".png":
-                with Image.open(file_path) as img:
-                    exif_bytes = img.info.get("exif")
-                if not exif_bytes:
-                    return None
-                return piexif.load(exif_bytes)
-            return piexif.load(file_path)
+            with Image.open(file_path) as img:
+                tiff = jm.strip_exif_prefix(img.info.get("exif"))
+                original = img.info.get("original_orientation")
+            if original not in (None, 1):
+                tiff = jm.set_short_tag(tiff, "0th", jm.T_ORIENTATION, int(original))
+            return tiff
+        except Exception as e:
+            logger.debug(f"HEIC EXIF не прочитан {file_path}: {e}")
+            return None
+
+    @staticmethod
+    def read_tiff(file_path: str) -> Optional[bytes]:
+        """
+        Сырой TIFF-блок EXIF файла (JPEG/PNG/HEIC). None — EXIF отсутствует.
+        MetadataError — контейнер/EXIF повреждены, файл нельзя менять.
+        """
+        if ExifHandler.is_heic_file(file_path):
+            return ExifHandler.read_heic_tiff(file_path)
+        return jm.find_exif_tiff(jm.read_bytes(file_path))
+
+    @staticmethod
+    def read_exif_data(file_path: str) -> Optional[Dict[str, Any]]:
+        """
+        EXIF в виде словаря piexif — только для чтения известных тегов
+        (маркер, даты). Для записи не используется: load отбрасывает
+        неизвестные теги. None — EXIF нет или не разбирается.
+        """
+        try:
+            tiff = ExifHandler.read_tiff(file_path)
+        except jm.MetadataError as e:
+            logger.debug(f"EXIF не разобран {file_path}: {e}")
+            return None
+        if tiff is None:
+            return None
+        try:
+            return piexif.load(tiff)
         except Exception:
             return None
+
+    # Держится прежнее имя: часть кода и тестов ссылалась на _load_exif_dict
+    _load_exif_dict = read_exif_data
+
+    @staticmethod
+    def _user_comment(tiff: Optional[bytes]) -> Optional[str]:
+        if tiff is None:
+            return None
+        try:
+            value = jm.raw_ifds(tiff).get("Exif", {}).get(jm.T_USERCOMMENT)
+        except jm.MetadataError:
+            return None
+        if value is None:
+            return None
+        return value.decode("utf-8", errors="ignore")
 
     @staticmethod
     def _read_marker_parts(file_path: str) -> Optional[list]:
         """Возвращает поля маркера сжатия из UserComment или None, если маркера нет."""
-        exif_dict = ExifHandler.read_exif_data(file_path)
-        if exif_dict is None:
+        user_comment = ExifHandler._user_comment(ExifHandler.read_tiff(file_path))
+        if user_comment is None or not user_comment.startswith(EXIF_COMPRESSION_MARKER):
             return None
-
-        if "Exif" not in exif_dict:
-            return None
-
-        exif_ifd = exif_dict["Exif"]
-        user_comment_tag = piexif.ExifIFD.UserComment
-
-        if user_comment_tag not in exif_ifd:
-            return None
-
-        user_comment = exif_ifd[user_comment_tag]
-        if isinstance(user_comment, bytes):
-            try:
-                user_comment = user_comment.decode("utf-8", errors="ignore")
-            except UnicodeDecodeError:
-                return None
-
-        if not isinstance(user_comment, str):
-            return None
-
-        if not user_comment.startswith(EXIF_COMPRESSION_MARKER):
-            return None
-
         return user_comment.split(":")
 
     @staticmethod
@@ -207,7 +241,10 @@ class ExifHandler:
             os.path.basename(file_path)
         ):
             return True
-        is_compressed, _, _ = ExifHandler.get_compression_info(file_path)
+        try:
+            is_compressed, _, _ = ExifHandler.get_compression_info(file_path)
+        except jm.MetadataError:
+            is_compressed = False
         return is_compressed
 
     @staticmethod
@@ -229,7 +266,10 @@ class ExifHandler:
         ):
             return False
 
-        is_compressed, _, _ = ExifHandler.get_compression_info(file_path)
+        try:
+            is_compressed, _, _ = ExifHandler.get_compression_info(file_path)
+        except jm.MetadataError:
+            return False
         if not is_compressed:
             return True
 
@@ -242,6 +282,8 @@ class ExifHandler:
         except OSError:
             return False
         return file_size > 0 and ExifHandler.is_marker_size_mismatch(file_size, marker_file_size)
+
+    # ----------------------------------------------------------- даты
 
     MARKER_SIZE_FIELD_WIDTH = 15
     MARKER_ORIG_SIZE_FIELD_WIDTH = 15
@@ -304,28 +346,50 @@ class ExifHandler:
         exif_dict.setdefault("Exif", {})[piexif.ExifIFD.DateTimeDigitized] = date_str
 
     @staticmethod
-    def _write_exif_to_png(file_path: str, exif_bytes: bytes) -> bool:
-        """
-        Запись готовых EXIF-байтов в PNG через eXIf-чанк (Pillow >= 10):
-        piexif.insert с PNG-файлом молча не работает. Перекодировка в памяти,
-        ICC-профиль сохраняется.
-        """
+    def _date_changes(tiff: Optional[bytes], date_str: str,
+                      include_datetime_original: bool) -> Dict[str, Dict[int, tuple]]:
+        """Изменения дат для build_exif; пусто, если какая-либо дата уже есть."""
+        if jm.has_any_date(tiff):
+            return {}
+        changes: Dict[str, Dict[int, tuple]] = {"0th": {}, "Exif": {}}
+        changes["0th"][jm.T_DATETIME] = jm.ascii_value(date_str)
+        changes["Exif"][jm.T_DATETIME_DIGITIZED] = jm.ascii_value(date_str)
+        if include_datetime_original:
+            changes["Exif"][jm.T_DATETIME_ORIGINAL] = jm.ascii_value(date_str)
+        return changes
+
+    # ----------------------------------------------------------- запись
+
+    @staticmethod
+    def _render(data: bytes, changes: Dict[str, Dict[int, tuple]]) -> bytes:
+        """Файл с изменённым EXIF: меняется только APP1-Exif / eXIf."""
+        tiff = jm.find_exif_tiff(data)
+        return ExifHandler._render_with_tiff(data, tiff, changes)
+
+    @staticmethod
+    def _render_with_tiff(data: bytes, tiff: Optional[bytes],
+                          changes: Dict[str, Dict[int, tuple]]) -> bytes:
+        if not any(changes.values()):
+            return data
+        if data[0:2] == b"\xff\xd8":
+            return jm.replace_jpeg_exif(data, jm.strip_exif_prefix(jm.build_exif(tiff, changes)))
+        if data.startswith(jm.PNG_SIGNATURE):
+            return jm.replace_png_exif(data, jm.strip_exif_prefix(jm.build_exif(tiff, changes)))
+        raise jm.MetadataError("unsupported container")
+
+    @staticmethod
+    def _write_changes(file_path: str,
+                       changes: Dict[str, Dict[int, tuple]]) -> bool:
+        """Атомарная запись изменений EXIF в файл; mtime сохраняется."""
         try:
-            with Image.open(file_path) as img:
-                img.load()
-                save_kwargs = {"format": "PNG"}
-                icc_profile = img.info.get("icc_profile")
-                if icc_profile:
-                    save_kwargs["icc_profile"] = icc_profile
-                buf = io.BytesIO()
-                img.save(buf, exif=exif_bytes, **save_kwargs)
-                data = buf.getvalue()
-            with open(file_path, "wb") as f:
-                f.write(data)
-            return True
-        except Exception as e:
-            logger.warning(f"Не удалось записать EXIF в PNG {file_path}: {e}")
+            data = jm.read_bytes(file_path)
+            rendered = ExifHandler._render(data, changes)
+        except (OSError, jm.MetadataError) as e:
+            logger.warning(f"EXIF не изменён {file_path}: {e}")
             return False
+        if rendered == data:
+            return True
+        return jm.write_in_place(file_path, rendered)
 
     @staticmethod
     def write_missing_dates(
@@ -336,46 +400,23 @@ class ExifHandler:
         отсутствии дат в EXIF: DateTime (0th) + DateTimeDigitized (Exif),
         DateTimeOriginal — только при флаге (реальная дата съёмки известна
         только для источника «имя файла»; соответствует Android
-        ExifUtil.writeMissingDates). При наличии любой даты — no-op (True).
-        HEIC не поддерживается (False) — соответствует Android ExifInterface.
+        ExifUtil.writeMissingDates). При наличии любой даты — no-op (True),
+        файл остаётся байт в байт прежним. HEIC не поддерживается (False) —
+        соответствует Android ExifInterface.
         """
+        if ExifHandler.is_heic_file(file_path):
+            return False
         try:
-            if ExifHandler.is_heic_file(file_path):
-                return False
-
-            existing = ExifHandler.read_exif_data(file_path)
-            if existing and ExifHandler._has_any_date(existing):
-                return True
-
-            # atime/mtime захватываются до записи: piexif.insert/Pillow переписывают файл
-            file_stat = os.stat(file_path)
-            exif_dict = existing if existing else {"0th": {}, "Exif": {}}
-            if "0th" not in exif_dict:
-                exif_dict["0th"] = {}
-            if "Exif" not in exif_dict:
-                exif_dict["Exif"] = {}
-
-            date_str = datetime.fromtimestamp(date_source_ms / 1000).strftime(
-                "%Y:%m:%d %H:%M:%S"
+            tiff = ExifHandler.read_tiff(file_path)
+            changes = ExifHandler._date_changes(
+                tiff,
+                datetime.fromtimestamp(date_source_ms / 1000).strftime("%Y:%m:%d %H:%M:%S"),
+                include_datetime_original,
             )
-            exif_dict["0th"][piexif.ImageIFD.DateTime] = date_str
-            exif_dict["Exif"][piexif.ExifIFD.DateTimeDigitized] = date_str
-            if include_datetime_original:
-                exif_dict["Exif"][piexif.ExifIFD.DateTimeOriginal] = date_str
-
-            exif_bytes = piexif.dump(exif_dict)
-            if os.path.splitext(file_path)[1].lower() == ".png":
-                ok = ExifHandler._write_exif_to_png(file_path, exif_bytes)
-            else:
-                piexif.insert(exif_bytes, file_path)
-                ok = True
-            if ok:
-                # mtime файла восстанавливается после записи
-                os.utime(file_path, (file_stat.st_atime, file_stat.st_mtime))
-            return ok
-        except Exception as e:
+        except (OSError, jm.MetadataError) as e:
             logger.warning(f"Не удалось дописать даты в {file_path}: {e}")
             return False
+        return ExifHandler._write_changes(file_path, changes)
 
     @staticmethod
     def backfill_missing_dates(file_path: str) -> bool:
@@ -387,68 +428,6 @@ class ExifHandler:
         return ExifHandler.write_missing_dates(file_path, mtime_ms, False)
 
     @staticmethod
-    def _add_marker_to_png(
-        file_path: str,
-        quality: int,
-        timestamp: int,
-        orig_size: Optional[int],
-        file_mtime: float,
-    ) -> bool:
-        """
-        Запись маркера в PNG через eXIf-чанк: piexif.insert не работает с
-        PNG-файлами, поэтому сборка (piexif.dump по байтам в памяти) и запись
-        через Pillow `img.save(exif=...)`.
-
-        Перекодировка выполняется в памяти: ICC-профиль сохраняется, а поле
-        size маркера получает точный размер записанного файла (поля маркера
-        фиксированной ширины — сухой прогон с заглушкой даёт ту же длину,
-        что и финальная запись).
-        """
-        try:
-            with Image.open(file_path) as img:
-                img.load()
-                icc_profile = img.info.get("icc_profile")
-                existing = img.info.get("exif")
-
-                exif_dict: Dict[str, Any] = {"0th": {}, "Exif": {}}
-                if existing:
-                    try:
-                        loaded = piexif.load(existing)
-                        if loaded:
-                            exif_dict = loaded
-                    except Exception:
-                        pass
-
-                if "Exif" not in exif_dict:
-                    exif_dict["Exif"] = {}
-
-                ExifHandler._backfill_missing_dates(exif_dict, file_mtime)
-
-                save_kwargs = {"format": "PNG"}
-                if icc_profile:
-                    save_kwargs["icc_profile"] = icc_profile
-
-                def save_with_marker(marker_text: str) -> bytes:
-                    exif_dict["Exif"][piexif.ExifIFD.UserComment] = marker_text.encode("utf-8")
-                    buf = io.BytesIO()
-                    img.save(buf, exif=piexif.dump(exif_dict), **save_kwargs)
-                    return buf.getvalue()
-
-                # Сухой прогон: фактический размер файла после записи маркера
-                stub = ExifHandler._build_marker(quality, timestamp, 0, orig_size)
-                actual_size = len(save_with_marker(stub))
-
-                marker = ExifHandler._build_marker(quality, timestamp, actual_size, orig_size)
-                data = save_with_marker(marker)
-
-            with open(file_path, "wb") as f:
-                f.write(data)
-            return True
-        except Exception as e:
-            logger.warning(f"Не удалось записать PNG-маркер в {file_path}: {e}")
-            return False
-
-    @staticmethod
     def add_compression_marker(
         file_path: str,
         quality: int,
@@ -457,17 +436,22 @@ class ExifHandler:
         date_source_mtime: Optional[float] = None,
     ) -> bool:
         """
-        Add compression marker to file, optionally preserving all source metadata.
+        Add compression marker to file, preserving all source metadata.
 
-        Если в EXIF файла нет ни одной даты, добавляются DateTime/DateTimeDigitized
-        из mtime файла (семантическое соответствие Android writeSkipMarker).
-        date_source_mtime позволяет задать источник даты явно (mtime исходника
-        до перезаписи); по умолчанию используется mtime самого файла.
+        В UserComment пишется маркер; если в EXIF файла нет ни одной даты,
+        добавляются DateTime/DateTimeDigitized из mtime файла (семантическое
+        соответствие Android writeSkipMarker). Прочие теги, превью и все
+        прочие сегменты/чанки файла остаются байт в байт прежними: EXIF берётся
+        из самого файла, `source_exif` не используется для записи (словарь
+        piexif неполон) и оставлен совместимости ради.
+        Поле size маркера — точная длина файла после записи (как патч
+        artifact в Android), поэтому рендер выполняется дважды: поля
+        фиксированной ширины дают одинаковую длину.
 
         Args:
             file_path: Path to file to modify
             quality: Compression quality level
-            source_exif: Optional source EXIF dictionary to preserve all metadata
+            source_exif: Не используется (совместимость сигнатуры)
             original_size: Original file size before compression (defaults to
                 the current file size, e.g. for inefficient-skip markers)
             date_source_mtime: Optional mtime источника дат (например, mtime
@@ -476,91 +460,37 @@ class ExifHandler:
         Returns:
             True if marker added successfully, False otherwise
         """
-        try:
-            # mtime строго до вставки EXIF: piexif.insert переписывает файл
-            if date_source_mtime is not None:
-                file_mtime = date_source_mtime
-            else:
-                file_mtime = os.path.getmtime(file_path)
-            marker_size = os.path.getsize(file_path)
-            marker_orig_size = original_size if original_size and original_size > 0 else marker_size
-
-            # PNG: маркер через eXIf-чанк (piexif.insert на PNG-файл молча не работает)
-            if os.path.splitext(file_path)[1].lower() == ".png":
-                timestamp = int(datetime.now().timestamp() * 1000)
-                return ExifHandler._add_marker_to_png(
-                    file_path, quality, timestamp, marker_orig_size, file_mtime
-                )
-
-            marker_bytes = None
-
-            if source_exif:
-                # Copy all metadata from source and add marker
-                exif_dict = {}
-                for ifd_name in ["0th", "Exif", "1st", "GPS", "Interop"]:
-                    if ifd_name in source_exif and source_exif[ifd_name]:
-                        exif_dict[ifd_name] = {}
-                        for tag, value in source_exif[ifd_name].items():
-                            exif_dict[ifd_name][tag] = value
-
-                if "Exif" not in exif_dict:
-                    exif_dict["Exif"] = {}
-
-                ExifHandler._backfill_missing_dates(exif_dict, file_mtime)
-
-                timestamp = int(datetime.now().timestamp() * 1000)
-                marker_data = ExifHandler._build_marker(
-                    quality, timestamp, marker_size, marker_orig_size
-                )
-                marker_bytes = marker_data.encode("utf-8")
-
-                exif_dict["Exif"][piexif.ExifIFD.UserComment] = marker_bytes
-            else:
-                # Read existing EXIF data
-                with open(file_path, 'rb') as f:
-                    exif_data = f.read()
-
-                try:
-                    exif_dict = piexif.load(exif_data)
-                except (piexif.InvalidImageDataError, ValueError, TypeError, Exception):
-                    exif_dict = None
-
-                if exif_dict is None or not exif_dict:
-                    exif_dict = {"0th": {}, "Exif": {}}
-
-                if "Exif" not in exif_dict:
-                    exif_dict["Exif"] = {}
-
-                ExifHandler._backfill_missing_dates(exif_dict, file_mtime)
-
-                timestamp = int(datetime.now().timestamp() * 1000)
-                marker_data = ExifHandler._build_marker(
-                    quality, timestamp, marker_size, marker_orig_size
-                )
-                marker_bytes = marker_data.encode("utf-8")
-
-                exif_dict["Exif"][piexif.ExifIFD.UserComment] = marker_bytes
-
-            exif_bytes = None
-            try:
-                exif_bytes = piexif.dump(exif_dict)
-            except Exception:
-                if marker_bytes is not None:
-                    try:
-                        minimal_exif = {
-                            "0th": {},
-                            "Exif": {piexif.ExifIFD.UserComment: marker_bytes},
-                        }
-                        exif_bytes = piexif.dump(minimal_exif)
-                    except Exception:
-                        return False
-                else:
-                    return False
-
-            piexif.insert(exif_bytes, file_path)
-            return True
-        except Exception:
+        if ExifHandler.is_heic_file(file_path):
             return False
+        try:
+            # mtime исходника дат строго до любой записи
+            file_mtime = (date_source_mtime if date_source_mtime is not None
+                          else os.path.getmtime(file_path))
+            data = jm.read_bytes(file_path)
+            tiff = jm.find_exif_tiff(data)
+            marker_orig_size = (original_size if original_size and original_size > 0
+                                else len(data))
+            timestamp = int(datetime.now().timestamp() * 1000)
+
+            def render(marker_size: int) -> bytes:
+                marker = ExifHandler._build_marker(quality, timestamp, marker_size, marker_orig_size)
+                changes: Dict[str, Dict[int, tuple]] = {"0th": {}, "Exif": {}}
+                if not jm.has_any_date(tiff):
+                    date_str = datetime.fromtimestamp(file_mtime).strftime("%Y:%m:%d %H:%M:%S")
+                    changes["0th"][jm.T_DATETIME] = jm.ascii_value(date_str)
+                    changes["Exif"][jm.T_DATETIME_DIGITIZED] = jm.ascii_value(date_str)
+                changes["Exif"][jm.T_USERCOMMENT] = jm.undefined_value(marker.encode("utf-8"))
+                return ExifHandler._render_with_tiff(data, tiff, changes)
+
+            stub = render(0)
+            final = render(len(stub))
+            if len(final) != len(stub):
+                # поля фиксированной ширины: длина обязана совпасть
+                final = render(len(final))
+        except (OSError, OverflowError, ValueError, jm.MetadataError) as e:
+            logger.warning(f"Не удалось записать маркер в {file_path}: {e}")
+            return False
+        return jm.write_in_place(file_path, final)
 
     @staticmethod
     def preserve_file_dates(source_path: str, target_path: str) -> bool:
@@ -572,12 +502,25 @@ class ExifHandler:
         except OSError:
             return False
 
+    # ------------------------------------------------------ проверка
+
+    @staticmethod
+    def lost_tags(source_tiff: Optional[bytes], target_tiff: Optional[bytes],
+                  allowed: set = frozenset()) -> list:
+        """Теги исходника, потерянные/изменённые в результате, по всем IFD."""
+        try:
+            return jm.lost_tags(source_tiff, target_tiff, allowed)
+        except jm.MetadataError as e:
+            return [f"unreadable: {e}"]
+
     @staticmethod
     def validate_exif_preservation(source_path: str, target_path: str) -> Dict[str, tuple]:
         """
         Validate if EXIF metadata was preserved in the compressed file.
 
-        Compares key EXIF tags between source and target files.
+        Сравнивает все теги всех IFD исходника и результата (включая
+        неизвестные piexif и теги «не в своём» IFD). Маркер и добавленные
+        даты — разрешённые отличия.
 
         Args:
             source_path: Path to the original image file
@@ -585,68 +528,20 @@ class ExifHandler:
 
         Returns:
             Dictionary with format: {tag_name: (present_in_source, present_in_target, values_equal)}
-            - present_in_source: bool - if tag exists in source file
-            - present_in_target: bool - if tag exists in target file
-            - values_equal: bool - if values are equal (both must be present)
         """
-        source_exif = ExifHandler.read_exif_data(source_path)
-        target_exif = ExifHandler.read_exif_data(target_path)
-
-        if source_exif is None and target_exif is None:
+        source_tiff = ExifHandler.read_tiff(source_path)
+        target_tiff = ExifHandler.read_tiff(target_path)
+        if source_tiff is None:
             return {}
-
-        result = {}
-
-        # Key tags to validate
-        key_tags = {
-            "0th": ["Make", "Model", "Software", "Orientation"],
-            "Exif": [
-                "DateTimeOriginal",
-                "DateTime",
-                "DateTimeDigitized",
-                "ExposureTime",
-                "ExposureBiasValue",
-                "FNumber",
-                "FocalLength",
-                "FocalLengthIn35mmFilm",
-                "PhotographicSensitivity",
-                "ISOSpeedRatings",
-            ],
-            "GPS": [
-                "GPSLatitude",
-                "GPSLatitudeRef",
-                "GPSLongitude",
-                "GPSLongitudeRef",
-                "GPSAltitude",
-            ],
-        }
-
-        for ifd_name, tag_names in key_tags.items():
-            for tag_name in tag_names:
-                source_present = False
-                target_present = False
-                values_equal = False
-
-                # Check source
-                if source_exif and ifd_name in source_exif:
-                    source_value = source_exif[ifd_name].get(tag_name)
-                    if source_value is not None:
-                        source_present = True
-
-                # Check target
-                if target_exif and ifd_name in target_exif:
-                    target_value = target_exif[ifd_name].get(tag_name)
-                    if target_value is not None:
-                        target_present = True
-
-                # Compare values if both present
-                if source_present and target_present:
-                    try:
-                        values_equal = source_exif[ifd_name][tag_name] == target_exif[ifd_name][tag_name]
-                    except Exception:
-                        values_equal = False
-
-                result[tag_name] = (source_present, target_present, values_equal)
-
+        allowed = {("Exif", jm.T_USERCOMMENT)}
+        allowed.update((ifd, tag) for ifd, tags in jm.DATE_TAGS.items() for tag in tags
+                       if tag not in jm.raw_ifds(source_tiff).get(ifd, {}))
+        lost = set(jm.lost_tags(source_tiff, target_tiff, allowed))
+        result: Dict[str, tuple] = {}
+        for ifd, tags in jm.raw_ifds(source_tiff).items():
+            for tag, value in tags.items():
+                name = f"{ifd}:{piexif.TAGS.get(ifd, {}).get(tag, {}).get('name', f'0x{tag:04X}')}"
+                result[name] = (True, f"{ifd}:0x{tag:04X}" not in lost,
+                                f"{ifd}:0x{tag:04X}" not in lost and
+                                jm.raw_ifds(target_tiff).get(ifd, {}).get(tag) == value)
         return result
-

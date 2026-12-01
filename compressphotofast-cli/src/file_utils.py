@@ -106,9 +106,13 @@ def find_image_files(
                     if entry.is_file():
                         file_path = entry.path
 
-                        if skip_app_dir:
-                            if APP_DIRECTORY in file_path:
-                                continue
+                        # только реальная папка CompressPhotoFast в пути, а не подстрока
+                        # в имени файла (…_com.compressphotofast.jpg)
+                        if skip_app_dir and any(
+                            part.lower() == APP_DIRECTORY.lower()
+                            for part in Path(file_path).parts
+                        ):
+                            continue
 
                         if skip_messenger and is_messenger_photo(file_path):
                             continue
