@@ -153,7 +153,7 @@ class ExifHandler:
         """
         if ExifHandler.is_heic_file(file_path):
             return ExifHandler.read_heic_tiff(file_path)
-        return jm.find_exif_tiff(jm.read_bytes(file_path))
+        return jm.find_exif_tiff_in_file(file_path)
 
     @staticmethod
     def read_exif_data(file_path: str) -> Optional[Dict[str, Any]]:
@@ -187,7 +187,22 @@ class ExifHandler:
             return None
         if value is None:
             return None
-        return value.decode("utf-8", errors="ignore")
+        return ExifHandler._user_comment_text(value)
+
+    # Кодировка в начале UserComment (спецификация EXIF). AndroidX ExifInterface
+    # (getValue, IFD_FORMAT_UNDEFINED) отбрасывает только её и читает до первого
+    # NUL — CLI строго так же: прочие префиксы (JIS, восемь NUL) Android маркером
+    # не считает, и файл обрабатывает.
+    _USER_COMMENT_CHARSET_PREFIX = b"ASCII\x00\x00\x00"
+
+    @staticmethod
+    def _user_comment_text(value: bytes) -> str:
+        """Текст UserComment: без кодировки-префикса и до первого NUL
+        (Android сохраняет строку с завершающим NUL — `int('123\\x00')` иначе
+        ломает разбор маркера, и сжатый файл считается несжатым)."""
+        if value.startswith(ExifHandler._USER_COMMENT_CHARSET_PREFIX):
+            value = value[len(ExifHandler._USER_COMMENT_CHARSET_PREFIX):]
+        return value.split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
 
     @staticmethod
     def _read_marker_parts(file_path: str) -> Optional[list]:
@@ -198,8 +213,7 @@ class ExifHandler:
         return user_comment.split(":")
 
     @staticmethod
-    def get_compression_info(file_path: str) -> Tuple[bool, int, int]:
-        parts = ExifHandler._read_marker_parts(file_path)
+    def _compression_info_from_parts(parts: Optional[list]) -> Tuple[bool, int, int]:
         if parts is None:
             return False, -1, 0
 
@@ -214,14 +228,13 @@ class ExifHandler:
         return False, -1, 0
 
     @staticmethod
-    def get_marker_file_size(file_path: str) -> Optional[int]:
-        """
-        Размер файла, записанный в маркере на момент сжатия.
+    def get_compression_info(file_path: str) -> Tuple[bool, int, int]:
+        return ExifHandler._compression_info_from_parts(
+            ExifHandler._read_marker_parts(file_path)
+        )
 
-        None — старый формат маркера без размера, заглушка незавершённой
-        двухфазной записи (нули) или нечитаемое поле (как в Android ExifUtil).
-        """
-        parts = ExifHandler._read_marker_parts(file_path)
+    @staticmethod
+    def _marker_file_size_from_parts(parts: Optional[list]) -> Optional[int]:
         if parts is None or len(parts) < 4:
             return None
         try:
@@ -231,15 +244,62 @@ class ExifHandler:
         return size if size > 0 else None
 
     @staticmethod
+    def get_marker_file_size(file_path: str) -> Optional[int]:
+        """
+        Размер файла, записанный в маркере на момент сжатия.
+
+        None — старый формат маркера без размера, заглушка незавершённой
+        двухфазной записи (нули) или нечитаемое поле (как в Android ExifUtil).
+        """
+        return ExifHandler._marker_file_size_from_parts(
+            ExifHandler._read_marker_parts(file_path)
+        )
+
+    @staticmethod
+    def _has_heic_compressed_suffix(file_path: str) -> bool:
+        return ExifHandler.is_heic_file(file_path) and has_heic_compressed_suffix(
+            os.path.basename(file_path)
+        )
+
+    @staticmethod
+    def is_marker_skip(file_path: str) -> bool:
+        """
+        Файл с маркером, повторно не обрабатываемый: маркер есть, и размер
+        в нём либо не записан, либо совпадает с текущим. Эквивалентен
+        `is_image_compressed(p) and not should_recompress(p)`, но EXIF
+        разбирается один раз, а не три (воркеры проверяют так каждый файл).
+        """
+        if ExifHandler._has_heic_compressed_suffix(file_path):
+            return True
+        try:
+            parts = ExifHandler._read_marker_parts(file_path)
+        except jm.MetadataError:
+            return False
+        if parts is None:
+            return False
+        is_compressed, _, _ = ExifHandler._compression_info_from_parts(parts)
+        if not is_compressed:
+            return False
+        marker_file_size = ExifHandler._marker_file_size_from_parts(parts)
+        if marker_file_size is None:
+            return True
+        try:
+            file_size = os.path.getsize(file_path)
+        except OSError:
+            return True
+        return not (
+            file_size > 0
+            and ExifHandler.is_marker_size_mismatch(file_size, marker_file_size)
+        )
+
+    @staticmethod
     def is_image_compressed(file_path: str) -> bool:
         """
         HEIC: первичный признак сжатости — суффикс имени (EXIF-маркер недоступен,
         как в Android getCompressionMarker). Далее стандартная проверка EXIF
         (в .heic-имени может быть JPEG-контент с маркером после replace-режима).
         """
-        if ExifHandler.is_heic_file(file_path) and has_heic_compressed_suffix(
-            os.path.basename(file_path)
-        ):
+        if ExifHandler._has_heic_compressed_suffix(file_path):
             return True
         try:
             is_compressed, _, _ = ExifHandler.get_compression_info(file_path)
@@ -261,19 +321,18 @@ class ExifHandler:
         HEIC с суффиксом _compressed — маркер без размера, всегда пропуск
         (как HEIC-маркер без размера в Android).
         """
-        if ExifHandler.is_heic_file(file_path) and has_heic_compressed_suffix(
-            os.path.basename(file_path)
-        ):
+        if ExifHandler._has_heic_compressed_suffix(file_path):
             return False
 
         try:
-            is_compressed, _, _ = ExifHandler.get_compression_info(file_path)
+            parts = ExifHandler._read_marker_parts(file_path)
         except jm.MetadataError:
             return False
+        is_compressed, _, _ = ExifHandler._compression_info_from_parts(parts)
         if not is_compressed:
             return True
 
-        marker_file_size = ExifHandler.get_marker_file_size(file_path)
+        marker_file_size = ExifHandler._marker_file_size_from_parts(parts)
         if marker_file_size is None:
             return False
 

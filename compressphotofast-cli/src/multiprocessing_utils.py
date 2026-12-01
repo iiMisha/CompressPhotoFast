@@ -49,8 +49,7 @@ def process_single_file_dry_run(
         # Check if processing is needed
         if not force:
             try:
-                if (ExifHandler.is_image_compressed(file_info.path) and
-                    not ExifHandler.should_recompress(file_info.path)):
+                if ExifHandler.is_marker_skip(file_info.path):
                     should_process = False
                     skip_reason = "Already compressed"
                 elif is_already_small(file_info.size):
@@ -369,8 +368,7 @@ def process_single_file(
 
         if not force:
             try:
-                if (ExifHandler.is_image_compressed(file_info.path) and
-                    not ExifHandler.should_recompress(file_info.path)):
+                if ExifHandler.is_marker_skip(file_info.path):
                     should_process = False
                     skip_reason = "Already compressed"
                 elif is_already_small(file_info.size):

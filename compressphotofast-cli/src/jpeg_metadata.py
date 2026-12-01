@@ -342,6 +342,72 @@ def find_exif_tiff(data: bytes) -> Optional[bytes]:
     raise MetadataError("unsupported container")
 
 
+def _read_exact(f, n: int) -> bytes:
+    data = b""
+    while len(data) < n:
+        chunk = f.read(n - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def find_exif_tiff_in_file(path: str) -> Optional[bytes]:
+    """
+    То же, что find_exif_tiff(read_bytes(path)), но без загрузки файла:
+    сегменты JPEG / чанки PNG пропускаются seek'ом, читается только APP1-Exif
+    / eXIf. Проверка маркера не читает мегабайты ради 60 байтов UserComment.
+    """
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(0)
+        head = _read_exact(f, 2)
+        if head == b"\xff\xd8":
+            i = 2
+            while i + 4 <= size:
+                f.seek(i)
+                hdr = _read_exact(f, 4)
+                if len(hdr) < 4 or hdr[0] != 0xFF:
+                    raise MetadataError("broken JPEG structure")
+                marker = hdr[1]
+                if marker == 0xFF:
+                    i += 1
+                    continue
+                if marker == 0xD8 or 0xD0 <= marker <= 0xD7:
+                    i += 2
+                    continue
+                if marker in (0xD9, 0xDA):
+                    break
+                length = int.from_bytes(hdr[2:4], "big")
+                if length < 2 or i + 2 + length > size:
+                    raise MetadataError("broken JPEG structure")
+                payload_len = length - 2
+                peek = _read_exact(f, min(len(EXIF_PREFIX), payload_len))
+                if marker == 0xE1 and peek == EXIF_PREFIX:
+                    return strip_exif_prefix(peek + _read_exact(f, payload_len - len(peek)))
+                i += 2 + length
+            return None
+        f.seek(0)
+        if _read_exact(f, len(PNG_SIGNATURE)) == PNG_SIGNATURE:
+            i = 8
+            while i + 12 <= size:
+                f.seek(i)
+                hdr = _read_exact(f, 8)
+                if len(hdr) < 8:
+                    break
+                length = int.from_bytes(hdr[0:4], "big")
+                ctype = hdr[4:8]
+                if i + 12 + length > size:
+                    break
+                if ctype == b"eXIf":
+                    return strip_exif_prefix(_read_exact(f, length))
+                i += 12 + length
+                if ctype == b"IEND":
+                    break
+            return None
+    raise MetadataError("unsupported container")
+
+
 def _segment(marker: int, payload: bytes) -> bytes:
     if len(payload) > MAX_APP_PAYLOAD:
         raise MetadataError("APP segment too large")

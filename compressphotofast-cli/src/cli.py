@@ -298,6 +298,10 @@ def _run_dry_run(
     table.add_column("Status", style="yellow")
     table.add_column("Reason")
 
+    # Пропуски не печатаем строкой на файл (на 100+ тыс. файлов таблица
+    # рендерится минутами) — считаем по причинам и выводим сводкой
+    skip_counts: dict = {}
+
     # Create a fixed-width column for progress descriptions to prevent flickering
     description_column = Column(width=60, overflow="ellipsis")
 
@@ -350,18 +354,18 @@ def _run_dry_run(
                             reason=skip_reason,
                         )
 
-                    # Add to table
-                    status = (
-                        "[green]Will compress[/green]" if should_process else "[red]Skip[/red]"
-                    )
-                    # Get compressed size if available
-                    compressed_size_str = "-"
-                    if should_process and test_result and test_result.success:
-                        compressed_size_str = format_size(test_result.compressed_size)
+                    # Add to table (only files to compress and errors)
+                    if should_process:
+                        compressed_size_str = "-"
+                        if test_result and test_result.success:
+                            compressed_size_str = format_size(test_result.compressed_size)
 
-                    table.add_row(
-                        file_info.name, format_size(file_info.size), compressed_size_str, status, skip_reason
-                    )
+                        table.add_row(
+                            file_info.name, format_size(file_info.size), compressed_size_str,
+                            "[green]Will compress[/green]", skip_reason
+                        )
+                    else:
+                        skip_counts[skip_reason] = skip_counts.get(skip_reason, 0) + 1
 
                 except Exception as e:
                     # Future raised exception (shouldn't happen due to try/except in worker)
@@ -392,6 +396,14 @@ def _run_dry_run(
             executor.shutdown(wait=False, cancel_futures=True)
 
     console.print(table)
+
+    if skip_counts:
+        skip_table = Table(title="Dry Run - Skipped")
+        skip_table.add_column("Reason", style="red")
+        skip_table.add_column("Files", justify="right")
+        for reason, count in sorted(skip_counts.items(), key=lambda item: -item[1]):
+            skip_table.add_row(reason or "-", str(count))
+        console.print(skip_table)
 
 
 def _run_compression(
