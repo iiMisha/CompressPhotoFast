@@ -441,8 +441,9 @@ class ExifHandler:
                        changes: Dict[str, Dict[int, tuple]]) -> bool:
         """Атомарная запись изменений EXIF в файл; mtime сохраняется."""
         try:
-            data = jm.read_bytes(file_path)
-            rendered = ExifHandler._render(data, changes)
+            with jm.log_context(file_path):
+                data = jm.read_bytes(file_path)
+                rendered = ExifHandler._render(data, changes)
         except (OSError, jm.MetadataError) as e:
             logger.warning(f"EXIF не изменён {file_path}: {e}")
             return False

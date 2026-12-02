@@ -150,7 +150,7 @@ class ImageCompressor:
 
             with Image.open(file_path) as img:
                 format = img.format or "JPEG"
-                if format.upper() in ["HEIC", "HEIF"]:
+                if format.upper() in ["HEIC", "HEIF", "MPO"]:
                     format = "JPEG"
 
                 compressed_bytes, compressed_size = ImageCompressor.compress_to_bytes(
@@ -258,6 +258,17 @@ class ImageCompressor:
         output_path: Optional[str] = None,
         preserve_exif: bool = True,
     ) -> CompressionResult:
+        """Сжатие файла; предупреждениям даёт имя файла (журнал запуска)."""
+        with jm.log_context(file_path):
+            return ImageCompressor._compress_image(file_path, quality, output_path, preserve_exif)
+
+    @staticmethod
+    def _compress_image(
+        file_path: str,
+        quality: int,
+        output_path: Optional[str] = None,
+        preserve_exif: bool = True,
+    ) -> CompressionResult:
         """
         Сжатие файла.
 
@@ -304,9 +315,6 @@ class ImageCompressor:
             # Нечитаемая структура — отказ: файл не трогаем.
             try:
                 source_tiff = ExifHandler.read_tiff(file_path)
-                # сырой блок ещё не разобран: битый EXIF должен проявиться здесь
-                if source_tiff is not None:
-                    jm.raw_ifds(source_tiff)
                 container, source_meta = ImageCompressor._source_metadata(
                     file_path, source_is_heic
                 )
@@ -315,13 +323,26 @@ class ImageCompressor:
                     False, original_size, 0, None,
                     f"Metadata unreadable; file left untouched: {e}"
                 )
+            # EXIF с битой структурой (неизвестный тип TIFF, значение за
+            # границей блока) не разобрать и не дописать: пиксели сжимаются,
+            # блок EXIF переносится как есть — без маркера и дат, поэтому
+            # сверка ниже — побайтовая
+            broken_exif = False
+            if preserve_exif and not source_is_heic and source_tiff is not None:
+                try:
+                    jm.raw_ifds(source_tiff)
+                except jm.MetadataError as e:
+                    broken_exif = True
+                    logger.warning(f"EXIF исходника повреждён, перенесён без изменений: {e}")
 
             in_place = output_path is None
             target = file_path + jm.TMP_SUFFIX if in_place else output_path
 
             with Image.open(file_path) as img:
                 format = img.format or "JPEG"
-                if format.upper() in ["HEIC", "HEIF"]:
+                if format.upper() in ["HEIC", "HEIF", "MPO"]:
+                    # MPO (Snapseed, стерео) — многокадровый JPEG: сжимается
+                    # первый кадр, как BitmapFactory в Android
                     format = "JPEG"
                 img_copy = img.copy()
                 if format.upper() == "JPEG":
@@ -341,7 +362,9 @@ class ImageCompressor:
 
             def render(marker_text: Optional[str]) -> bytes:
                 tiff = None
-                if preserve_exif:
+                if broken_exif:
+                    tiff = source_tiff
+                elif preserve_exif:
                     marker = {"text": marker_text} if marker_text is not None else None
                     tiff = ImageCompressor._output_tiff(
                         source_tiff if preserve_exif else None, source_mtime, marker
@@ -361,7 +384,10 @@ class ImageCompressor:
 
             # Сверка: все теги исходника на месте (кроме разрешённых изменений)
             lost = []
-            if preserve_exif:
+            if preserve_exif and broken_exif:
+                out_tiff = jm.find_exif_tiff(new_data)
+                lost = [] if out_tiff == source_tiff else ["broken EXIF not carried verbatim"]
+            elif preserve_exif:
                 allowed = {("Exif", jm.T_USERCOMMENT)}
                 try:
                     out_tiff = jm.find_exif_tiff(new_data)
@@ -431,7 +457,8 @@ class ImageCompressor:
                 original_size,
                 compressed_size,
                 saved_path,
-                "Compressed successfully",
+                "Compressed (broken EXIF kept as is, no marker)" if broken_exif
+                else "Compressed successfully",
                 metadata_preserved=True,
                 metadata_details=metadata_details,
             )

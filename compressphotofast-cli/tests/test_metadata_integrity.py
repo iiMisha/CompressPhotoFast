@@ -4,6 +4,7 @@
 чанка PNG; повреждённый EXIF и сбой записи оставляют файл побайтово прежним.
 """
 
+import logging
 import os
 import struct
 import time
@@ -403,19 +404,38 @@ def _broken_jpeg(path):
     return data
 
 
-def test_broken_exif_refuses_marker_and_compression(tmp_path, monkeypatch):
+def test_broken_exif_refuses_marker_but_compresses_verbatim(tmp_path, monkeypatch):
+    """Битый EXIF не дописать: на месте файл не трогаем, копия — EXIF как есть."""
     monkeypatch.setattr(ImageCompressor, "is_compression_efficient", staticmethod(lambda a, b: True))
     src, out = str(tmp_path / "broken.jpg"), str(tmp_path / "out.jpg")
     before = _broken_jpeg(src)
+    src_tiff = jm.find_exif_tiff(before)
 
     assert ExifHandler.add_compression_marker(src, 99) is False
     assert ExifHandler.write_missing_dates(src, 1_500_000_000_000, False) is False
     result = ImageCompressor.compress_image(src, Q, out)
+    assert result.success is True
+    assert "broken EXIF kept as is" in result.message
+    assert jm.find_exif_tiff(jm.read_bytes(out)) == src_tiff
+    assert jm.read_bytes(src) == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["broken.jpg", "out.jpg"]
+
+    # неэффективное сжатие: маркер в битый EXIF не пишется — файл не тронут
+    monkeypatch.setattr(ImageCompressor, "is_compression_efficient", staticmethod(lambda a, b: False))
+    result = ImageCompressor.compress_image(src, Q)
     assert result.success is False
     assert "untouched" in result.message
-    assert not os.path.exists(out)
     assert jm.read_bytes(src) == before
-    assert list(p.name for p in tmp_path.iterdir()) == ["broken.jpg"]
+
+
+def test_warning_names_file(tmp_path, caplog):
+    """Предупреждение jpeg_metadata дополняется именем файла (журнал запуска)."""
+    src = str(tmp_path / "near.jpg")
+    _near_limit_jpeg(src)
+    with caplog.at_level(logging.WARNING, logger="src.jpeg_metadata"):
+        with jm.log_context(src):
+            assert ExifHandler.add_compression_marker(src, 99, original_size=1000) is True
+    assert any("превью удалено" in r.message and src in r.message for r in caplog.records)
 
 
 def test_failed_atomic_write_leaves_original_intact(tmp_path, monkeypatch):
@@ -741,3 +761,19 @@ def test_duplicate_tag_is_kept_and_its_loss_detected():
     # результат, где дубль потерян, сверка после записи обязана забраковать
     assert jm.lost_tags(tiff, _duplicate_makernote_tiff(with_duplicate=False),
                         {("Exif", jm.T_USERCOMMENT)}) == ["Exif:0x927C"]
+
+
+def test_mpo_saved_as_single_frame_jpeg(tmp_path, monkeypatch):
+    """Snapseed MPO: Pillow открывает как MPO — результат должен быть JPEG первого кадра."""
+    monkeypatch.setattr(ImageCompressor, "is_compression_efficient", staticmethod(lambda a, b: True))
+    src, out = str(tmp_path / "mpo.jpg"), str(tmp_path / "out.jpg")
+    from PIL import MpoImagePlugin  # noqa: F401  (регистрирует формат)
+    _noise().save(src, format="MPO", save_all=True, append_images=[_noise(seed=2)], quality=95)
+    assert Image.open(src).format == "MPO"
+
+    result = ImageCompressor.compress_image(src, Q, out)
+
+    assert result.success is True, result.message
+    with Image.open(out) as img:
+        assert img.format == "JPEG"
+        img.load()

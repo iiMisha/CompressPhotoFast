@@ -17,13 +17,34 @@ IFD (теги Samsung/Panasonic в IFD0, OtherImageStart, InteropVersion,
 Запись на место — только атомарная: временный файл -> сверка -> os.replace.
 """
 
+import contextlib
 import logging
 import os
 import struct
 import zlib
-from typing import Dict, List, Optional, Set, Tuple
+from contextvars import ContextVar
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+# файл, над которым идёт текущая операция: добавляется к предупреждениям
+# модуля, иначе в журнале запуска предупреждение без пути
+_log_path: ContextVar[Optional[str]] = ContextVar("log_path", default=None)
+
+
+@contextlib.contextmanager
+def log_context(path: Optional[str]) -> Iterator[None]:
+    """Контекст: предупреждения jpeg_metadata дополняются именем файла."""
+    token = _log_path.set(path)
+    try:
+        yield
+    finally:
+        _log_path.reset(token)
+
+
+def _where() -> str:
+    path = _log_path.get()
+    return f" ({path})" if path else ""
 
 EXIF_PREFIX = b"Exif\x00\x00"
 ICC_HEADER = b"ICC_PROFILE\x00"
@@ -326,7 +347,7 @@ def build_exif(tiff: Optional[bytes],
         stripped = _without_thumbnail(base_bytes)
         if stripped is None:
             raise MetadataError("EXIF block too large for APP1 segment")
-        logger.warning("EXIF не влезает в APP1: встроенное превью удалено")
+        logger.warning("EXIF не влезает в APP1: встроенное превью удалено" + _where())
         return build_exif(bytes(stripped), changes)
     return result
 
