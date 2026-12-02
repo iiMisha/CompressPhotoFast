@@ -219,7 +219,10 @@ class ImageCompressor:
         header = jm.jpeg_header(data)
         if header is None:
             raise jm.MetadataError("broken JPEG structure")
-        return "JPEG", header[0]
+        # из заголовка исходника переносятся только метаданные: таблицы (DQT),
+        # кадр (SOF) и таблицы Хаффмана принадлежат кодированным пикселям
+        # исходника и перед таблицами результата дают недекодируемый файл
+        return "JPEG", [s for s in header[0] if 0xE0 <= s[0] <= 0xEF or s[0] == 0xFE]
 
     @staticmethod
     def _splice(dst_data: bytes, container: str, source_meta: list, tiff: Optional[bytes]
@@ -230,19 +233,19 @@ class ImageCompressor:
 
     @staticmethod
     def _output_tiff(source_tiff: Optional[bytes], source_mtime: Optional[float],
-                     heic_marker: Optional[dict] = None) -> Optional[bytes]:
+                     marker: Optional[dict] = None) -> Optional[bytes]:
         """
         EXIF копии: исходный TIFF-блок плюс даты из mtime, если дат нет
-        (гарантия дат в копии), плюс маркер для конвертированного HEIC.
+        (гарантия дат в копии), плюс маркер сжатия.
         """
         changes: Dict[str, Dict[int, tuple]] = {"0th": {}, "Exif": {}}
         if source_mtime is not None and not jm.has_any_date(source_tiff):
             date_str = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(source_mtime))
             changes["0th"][jm.T_DATETIME] = jm.ascii_value(date_str)
             changes["Exif"][jm.T_DATETIME_DIGITIZED] = jm.ascii_value(date_str)
-        if heic_marker is not None:
+        if marker is not None:
             changes["Exif"][jm.T_USERCOMMENT] = jm.undefined_value(
-                heic_marker["text"].encode("utf-8")
+                marker["text"].encode("utf-8")
             )
         if not any(changes.values()):
             return source_tiff
@@ -326,23 +329,20 @@ class ImageCompressor:
                 else:
                     img_copy.save(target, format="PNG", optimize=True)
 
-            # Маркер конвертированного HEIC: поле size — точная длина файла,
-            # поэтому рендер дважды (поля фиксированной ширины)
-            heic_marker = None
-            if source_is_heic:
-                heic_marker = {
-                    "quality": quality,
-                    "timestamp": int(time.time() * 1000),
-                    "orig_size": original_size,
-                    "mtime": source_mtime,
-                }
+            # Маркер сжатия в копии (как writeExifToArtifact в Android): поле
+            # size — точная длина файла, поэтому рендер дважды (поля
+            # фиксированной ширины). Без маркера повторный запуск пережимал бы
+            # уже сжатый файл заново
+            marker_info = {
+                "quality": quality,
+                "timestamp": int(time.time() * 1000),
+                "orig_size": original_size,
+            }
 
             def render(marker_text: Optional[str]) -> bytes:
                 tiff = None
                 if preserve_exif:
-                    marker = None
-                    if heic_marker is not None and marker_text is not None:
-                        marker = {"text": marker_text}
+                    marker = {"text": marker_text} if marker_text is not None else None
                     tiff = ImageCompressor._output_tiff(
                         source_tiff if preserve_exif else None, source_mtime, marker
                     )
@@ -350,27 +350,27 @@ class ImageCompressor:
                     jm.read_bytes(target), container, source_meta, tiff
                 )
 
-            if heic_marker is not None:
-                stub = ExifHandler._build_marker(
-                    heic_marker["quality"], heic_marker["timestamp"], 0, heic_marker["orig_size"]
-                )
-                size = len(render(stub))
-                heic_marker["text"] = ExifHandler._build_marker(
-                    heic_marker["quality"], heic_marker["timestamp"], size,
-                    heic_marker["orig_size"]
-                )
-            new_data = render(heic_marker["text"] if heic_marker else None)
+            stub = ExifHandler._build_marker(
+                marker_info["quality"], marker_info["timestamp"], 0, marker_info["orig_size"]
+            )
+            size = len(render(stub))
+            marker_text = ExifHandler._build_marker(
+                marker_info["quality"], marker_info["timestamp"], size, marker_info["orig_size"]
+            )
+            new_data = render(marker_text)
 
             # Сверка: все теги исходника на месте (кроме разрешённых изменений)
             lost = []
             if preserve_exif:
-                allowed = set()
-                if heic_marker is not None:
-                    allowed.add(("Exif", jm.T_USERCOMMENT))
+                allowed = {("Exif", jm.T_USERCOMMENT)}
                 try:
-                    lost = ExifHandler.lost_tags(
-                        source_tiff, jm.find_exif_tiff(new_data), allowed
-                    )
+                    out_tiff = jm.find_exif_tiff(new_data)
+                    # EXIF исходника у предела APP1: превью пожертвовано ради
+                    # маркера — теги IFD1 в свёртке не считаются потерей
+                    src_ifds = jm.raw_ifds(source_tiff) if source_tiff is not None else {}
+                    if out_tiff is not None and "1st" in src_ifds and "1st" not in jm.raw_ifds(out_tiff):
+                        allowed |= {("1st", tag) for tag in src_ifds["1st"]}
+                    lost = ExifHandler.lost_tags(source_tiff, out_tiff, allowed)
                 except jm.MetadataError as e:
                     lost = [f"unreadable output: {e}"]
             if lost:

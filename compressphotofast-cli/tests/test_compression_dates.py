@@ -95,10 +95,13 @@ def test_jpeg_без_exif_копия_получает_даты_из_mtime_исх
         assert dt == expected
         assert dd == expected
         assert do is None  # DateTimeOriginal не выдумывается
-        # Маркера на success-пути нет
+        # Маркер сжатия в каждой копии (writeExifToArtifact в Android):
+        # качество и точный размер файла
         assert not os.path.splitext(out)[1].lower() == ".png"
-        is_marker, _, _ = ExifHandler.get_compression_info(out)
-        assert not is_marker
+        is_marker, marker_quality, _ = ExifHandler.get_compression_info(out)
+        assert is_marker
+        assert marker_quality == 40
+        assert ExifHandler.get_marker_file_size(out) == os.path.getsize(out)
         # mtime исходника не меняется
         assert os.path.getmtime(src) == mtime
     finally:

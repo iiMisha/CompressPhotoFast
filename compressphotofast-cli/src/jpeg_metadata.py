@@ -10,15 +10,20 @@ IFD (теги Samsung/Panasonic в IFD0, OtherImageStart, InteropVersion,
 
 Принцип этого модуля: исходный TIFF-блок EXIF не перестраивается. Изменения
 (маркер, даты) дописываются в конец блока копиями затронутых IFD — все
-прежние смещения остаются действительными, MakerNote и превью не трогаются.
+прежние смещения остаются действительными, MakerNote и превью не трогаются;
+копии IFD содержат только таблицы записей и ссылаются на прежние значения
+(не копируют MakerNote/превью-данные, иначе EXIF не влезает в APP1).
 В JPEG заменяется только сегмент APP1-Exif, в PNG — только чанк eXIf.
 Запись на место — только атомарная: временный файл -> сверка -> os.replace.
 """
 
+import logging
 import os
 import struct
 import zlib
 from typing import Dict, List, Optional, Set, Tuple
+
+logger = logging.getLogger(__name__)
 
 EXIF_PREFIX = b"Exif\x00\x00"
 ICC_HEADER = b"ICC_PROFILE\x00"
@@ -28,6 +33,9 @@ MAX_APP_PAYLOAD = 65533
 TMP_SUFFIX = ".cpf-tmp"
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# Маркеры кадра (SOF0…SOF15 кроме DHT/JPG/DAC): в заголовке JPEG ровно один
+JPEG_SOF_MARKERS = frozenset(
+    m for m in range(0xC0, 0xD0) if m not in (0xC4, 0xC8, 0xCC))
 
 BYTE, ASCII, SHORT, LONG, RATIONAL, UNDEFINED, SLONG, SRATIONAL = 1, 2, 3, 4, 5, 7, 9, 10
 TYPE_SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
@@ -41,6 +49,9 @@ T_DATETIME_ORIGINAL = 0x9003
 T_DATETIME_DIGITIZED = 0x9004
 T_USERCOMMENT = 0x9286
 T_GPS_DATESTAMP = 0x001D
+# IFD1 (встроенное превью): смещение и длина JPEG-данных превью
+T_THUMBNAIL_OFFSET = 0x0201
+T_THUMBNAIL_LENGTH = 0x0202
 
 DATE_TAGS: Dict[str, Tuple[int, ...]] = {
     "0th": (T_DATETIME,),
@@ -148,11 +159,23 @@ def raw_ifds(tiff: Optional[bytes]) -> Dict[str, Dict[int, bytes]]:
     Все теги всех IFD как {ifd: {tag: value_bytes}} — включая неизвестные
     piexif и находящиеся «не в своём» IFD. Пусто, если EXIF нет.
     """
+    result: Dict[str, Dict[int, bytes]] = {}
+    _walk_ifds(tiff, result, lambda ifd, tag, value: ifd.__setitem__(tag, value))
+    return result
+
+
+def _ifd_values(tiff: Optional[bytes]) -> Dict[str, Dict[int, List[bytes]]]:
+    """Все значения тегов всех IFD списками (дубли тега — по порядку)."""
+    result: Dict[str, Dict[int, List[bytes]]] = {}
+    _walk_ifds(tiff, result, lambda ifd, tag, value: ifd.setdefault(tag, []).append(value))
+    return result
+
+
+def _walk_ifds(tiff: Optional[bytes], result: dict, visit) -> None:
     if tiff is None:
-        return {}
+        return
     endian = _endian(tiff)
     ifd0 = struct.unpack(endian + "L", tiff[4:8])[0]
-    result: Dict[str, Dict[int, bytes]] = {}
     visited: Set[int] = set()
 
     def collect(name: str, offset: int) -> List[Tuple[int, bytes]]:
@@ -160,7 +183,9 @@ def raw_ifds(tiff: Optional[bytes]) -> Dict[str, Dict[int, bytes]]:
             raise MetadataError("IFD loop")
         visited.add(offset)
         entries, _ = parse_ifd(tiff, offset)
-        result[name] = {tag: entry_value(tiff, raw) for tag, raw in entries}
+        ifd = result.setdefault(name, {})
+        for tag, raw in entries:
+            visit(ifd, tag, entry_value(tiff, raw))
         return entries
 
     if ifd0:
@@ -177,7 +202,6 @@ def raw_ifds(tiff: Optional[bytes]) -> Dict[str, Dict[int, bytes]]:
             collect("GPS", gps_offset)
         if len(next_ptr) == 4 and any(next_ptr):
             collect("1st", struct.unpack(endian + "L", next_ptr)[0])
-    return result
 
 
 def has_any_date(tiff: Optional[bytes]) -> bool:
@@ -202,10 +226,11 @@ def lost_tags(src_tiff: Optional[bytes], dst_tiff: Optional[bytes],
     """
     if src_tiff is None:
         return []
-    src, dst = raw_ifds(src_tiff), raw_ifds(dst_tiff)
+    src, dst = _ifd_values(src_tiff), _ifd_values(dst_tiff)
     lost = []
     for ifd, tags in src.items():
         for tag, value in tags.items():
+            # список значений: дубль тега должен остаться в том же числе
             if ((ifd, tag) not in allowed and (ifd, tag) not in POINTER_TAGS
                     and dst.get(ifd, {}).get(tag) != value):
                 lost.append(f"{ifd}:0x{tag:04X}")
@@ -221,7 +246,8 @@ def build_exif(tiff: Optional[bytes],
     'Exif\\0\\0' + TIFF с изменениями (format: {ifd: {tag: (type, count, bytes)}}).
     Исходный блок копируется байт в байт; копии затронутых IFD дописываются
     в конец (сначала Exif IFD, затем IFD0 с указателем на него), заголовок
-    TIFF указывает на новую IFD0. Поддерживаются IFD0 и Exif IFD.
+    TIFF указывает на новую IFD0. Значения неизменённых тегов длиннее 4 байт
+    не копируются — записи копии ссылаются на них в исходном блоке. Поддерживаются IFD0 и Exif IFD.
     """
     if tiff is not None:
         endian = _endian(tiff)
@@ -240,30 +266,43 @@ def build_exif(tiff: Optional[bytes],
     base_bytes = bytes(base)
 
     def merged(entries: List[Tuple[int, bytes]], diff: Dict[int, Tuple[int, int, bytes]]):
-        # неизменённые записи переносятся как есть: тот же тип, count и байты значения
-        kept = {
-            tag: (*_entry_type_count(base_bytes, raw), entry_value(base_bytes, raw))
-            for tag, raw in entries if tag not in diff
-        }
-        kept.update(diff)
+        # неизменённые записи переносятся как есть: тот же тип и count; значения
+        # длиннее 4 байт (MakerNote, превью-данные) остаются лежать в исходном
+        # блоке — копия IFD ссылается на них прежним смещением, а не копирует их
+        # (иначе EXIF с MakerNote в десятки КБ не влезает в APP1)
+        # записи списком: дубль тега в исходном IFD (встречается у Huawei)
+        # переносится вместе с остальными
+        kept = []
+        for tag, raw in entries:
+            if tag in diff:
+                continue
+            typ, count = _entry_type_count(base_bytes, raw)
+            value = entry_value(base_bytes, raw)
+            if len(value) > 4:
+                kept.append((tag, (typ, count, b"", raw[8:12])))
+            else:
+                kept.append((tag, (typ, count, value, None)))
+        kept.extend((tag, (*entry, None)) for tag, entry in diff.items())
         return kept
 
-    def block(offset: int, entries: Dict[int, Tuple[int, int, bytes]], with_next: bytes) -> bytes:
-        tags = sorted(entries)
-        table_len = 2 + 12 * len(tags) + len(with_next)
+    def block(offset: int,
+              entries: List[Tuple[int, Tuple[int, int, bytes, Optional[bytes]]]],
+              with_next: bytes) -> bytes:
+        entries = sorted(entries, key=lambda item: item[0])
+        table_len = 2 + 12 * len(entries) + len(with_next)
         values = bytearray()
         packed = []
-        for tag in tags:
-            typ, count, value = entries[tag]
-            if TYPE_SIZE.get(typ, 0) * count != len(value):
-                raise MetadataError("value length does not match type/count")
-            if len(value) <= 4:
-                field = value.ljust(4, b"\x00")
-            else:
-                field = struct.pack(endian + "L", offset + table_len + len(values))
-                values += value
+        for tag, (typ, count, value, field) in entries:
+            if field is None:
+                if TYPE_SIZE.get(typ, 0) * count != len(value):
+                    raise MetadataError("value length does not match type/count")
+                if len(value) <= 4:
+                    field = value.ljust(4, b"\x00")
+                else:
+                    field = struct.pack(endian + "L", offset + table_len + len(values))
+                    values += value
             packed.append(struct.pack(endian + "HHI", tag, typ, count) + field)
-        return (struct.pack(endian + "H", len(tags)) + b"".join(packed)
+        return (struct.pack(endian + "H", len(entries)) + b"".join(packed)
                 + with_next + bytes(values))
 
     out = bytearray(base)
@@ -282,8 +321,45 @@ def build_exif(tiff: Optional[bytes],
         out[4:8] = struct.pack(endian + "L", new_ifd0_offset)
     result = EXIF_PREFIX + bytes(out)
     if len(result) > MAX_APP_PAYLOAD:
-        raise MetadataError("EXIF block too large for APP1 segment")
+        # EXIF у самого предела APP1: пожертвовать встроенным превью (IFD1),
+        # иначе маркер/даты в файл не записать
+        stripped = _without_thumbnail(base_bytes)
+        if stripped is None:
+            raise MetadataError("EXIF block too large for APP1 segment")
+        logger.warning("EXIF не влезает в APP1: встроенное превью удалено")
+        return build_exif(bytes(stripped), changes)
     return result
+
+
+def _without_thumbnail(tiff: bytes) -> Optional[bytes]:
+    """
+    TIFF без встроенного превью: данные превью отрезаются от начала до конца
+    блока, указатель IFD0 на IFD1 обнуляется — остальные смещения не меняются
+    (MakerNote с абсолютными смещениями остаётся целым). None — превью нет
+    или оно не в конце блока.
+    """
+    endian = _endian(tiff)
+    ifd0_offset = struct.unpack(endian + "L", tiff[4:8])[0]
+    if not ifd0_offset:
+        return None
+    zeroth, next_ptr = parse_ifd(tiff, ifd0_offset)
+    if len(next_ptr) < 4 or not any(next_ptr):
+        return None
+    try:
+        thumb_offset = _pointer(tiff, parse_ifd(tiff, struct.unpack(endian + "L", next_ptr)[0])[0],
+                               T_THUMBNAIL_OFFSET)
+        thumb_length = _pointer(tiff, parse_ifd(tiff, struct.unpack(endian + "L", next_ptr)[0])[0],
+                                T_THUMBNAIL_LENGTH)
+    except MetadataError:
+        return None
+    # за превью разрешён только короткий хвост-выравнивание
+    if not thumb_offset or not thumb_length or thumb_offset > len(tiff) \
+            or len(tiff) - (thumb_offset + thumb_length) > 32:
+        return None
+    out = bytearray(tiff[:thumb_offset])
+    next_pos = ifd0_offset + 2 + 12 * len(zeroth)
+    out[next_pos:next_pos + 4] = b"\x00\x00\x00\x00"
+    return bytes(out)
 
 
 # ------------------------------------------------------------------- JPEG
@@ -483,7 +559,12 @@ def splice_jpeg_metadata(dst_data: bytes, src_segments: List[Tuple[int, bytes]],
             continue
         out += _segment(marker, payload)
     out += dst_data[rest:]
-    return bytes(out)
+    result = bytes(out)
+    # ровно один кадр: таблицы/кадр исходника перед таблицами результата
+    # дают файл, который ни один декодер не открывает
+    if sum(1 for marker, _ in jpeg_header(result)[0] if marker in JPEG_SOF_MARKERS) != 1:
+        raise MetadataError("output JPEG would have more than one frame")
+    return result
 
 
 # -------------------------------------------------------------------- PNG

@@ -153,7 +153,7 @@ def test_jpeg_copy_keeps_every_tag_and_segment(tmp_path, monkeypatch):
     assert result.success, result.message
     assert result.metadata_preserved is True
     after = jm.read_bytes(out)
-    assert ExifHandler.lost_tags(jm.find_exif_tiff(before), jm.find_exif_tiff(after)) == []
+    assert ExifHandler.lost_tags(jm.find_exif_tiff(before), jm.find_exif_tiff(after), {("Exif", jm.T_USERCOMMENT)}) == []
     # неизвестные piexif теги и теги «не в своём» IFD пережили сжатие
     ifds = jm.raw_ifds(jm.find_exif_tiff(after))
     assert ifds["0th"][0x9207] == (2).to_bytes(2, "big")
@@ -197,6 +197,83 @@ def test_copy_without_exif_gets_only_dates(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------------- записи на месте JPEG
+
+
+# ------------------------------------------- EXIF у предела APP1 (MakerNote камеры)
+
+MAKER_NOTE = bytes(range(256)) * 224  # 57 344 байта — как у старых Nikon Coolpix
+
+
+def _makernote_jpeg(path):
+    """JPEG с EXIF ~61 КБ: MakerNote на 57 КБ + превью; свободно в APP1 ~4 КБ.
+
+    Регрессия: копия Exif IFD переносила MakerNote целиком, EXIF вырастал на
+    57 КБ и маркер пропуска не записывался («EXIF block too large for APP1»).
+    """
+    exif = _rich_exif()
+    exif["Exif"][piexif.ExifIFD.MakerNote] = MAKER_NOTE
+    tiff = jm.strip_exif_prefix(piexif.dump(exif))
+    long_sum = sum(len(v) for tags in jm.raw_ifds(tiff).values() for v in tags.values()
+                   if len(v) > 4)
+    assert len(tiff) <= jm.MAX_APP_PAYLOAD - len(jm.EXIF_PREFIX) < len(tiff) + long_sum
+    plain = path + ".plain"
+    _noise().save(plain, format="JPEG", quality=92)
+    data = jm.splice_jpeg_metadata(jm.read_bytes(plain), EXTRA_SEGMENTS, tiff)
+    os.remove(plain)
+    with open(path, "wb") as f:
+        f.write(data)
+    return data
+
+
+def test_build_exif_does_not_copy_long_values(tmp_path):
+    src = str(tmp_path / "DSCN0001.jpg")
+    tiff = jm.find_exif_tiff(_makernote_jpeg(src))
+    marker = jm.undefined_value(b"CompressPhotoFast_Compressed:99:1:" + b"0" * 30)
+
+    built = jm.build_exif(tiff, {"Exif": {jm.T_USERCOMMENT: marker}})
+
+    limit = jm.MAX_APP_PAYLOAD - len(jm.EXIF_PREFIX)
+    assert len(built) <= limit
+    # прибавка — только таблицы записей и сам маркер, без MakerNote
+    assert len(built) - len(tiff) < 1500
+    new_tiff = jm.strip_exif_prefix(built)
+    assert ExifHandler.lost_tags(tiff, new_tiff, {("Exif", jm.T_USERCOMMENT)}) == []
+    assert jm.raw_ifds(new_tiff)["Exif"][0x927C] == MAKER_NOTE
+    assert piexif.load(built)["Exif"][piexif.ExifIFD.MakerNote] == MAKER_NOTE
+    # значения <= 4 байт по-прежнему лежат в самой записи, не по смещению
+    endian = jm._endian(new_tiff)
+    ifd0 = struct.unpack(endian + "L", new_tiff[4:8])[0]
+    orientation = [raw for tag, raw in jm.parse_ifd(new_tiff, ifd0)[0]
+                   if tag == piexif.ImageIFD.Orientation][0]
+    assert orientation[8:10] == (6).to_bytes(2, "big")
+
+
+def test_marker_fits_next_to_big_makernote(tmp_path):
+    src = str(tmp_path / "DSCN0002.jpg")
+    before = _makernote_jpeg(src)
+    old_mtime = _set_old_mtime(src, 1_400_000_000)
+
+    assert ExifHandler.add_compression_marker(src, 99) is True
+
+    after = jm.read_bytes(src)
+    assert _metadata_segments(after) == _metadata_segments(before)
+    assert ExifHandler.lost_tags(jm.find_exif_tiff(before), jm.find_exif_tiff(after),
+                                 {("Exif", jm.T_USERCOMMENT)}) == []
+    assert ExifHandler.get_marker_file_size(src) == len(after)
+    assert ExifHandler.is_marker_skip(src) is True
+    assert int(os.path.getmtime(src)) == old_mtime
+
+
+def test_copy_keeps_big_makernote(tmp_path):
+    src = str(tmp_path / "DSCN0003.jpg")
+    _makernote_jpeg(src)
+    dst = str(tmp_path / "out.jpg")
+
+    result = ImageCompressor.compress_image(src, Q, dst, preserve_exif=True)
+
+    assert result.success, result.message
+    dst_tiff = jm.find_exif_tiff(jm.read_bytes(dst))
+    assert jm.raw_ifds(dst_tiff)["Exif"][0x927C] == MAKER_NOTE
 
 
 def test_marker_changes_only_exif_segment_and_keeps_mtime(tmp_path):
@@ -370,7 +447,7 @@ def test_replace_mode_leaves_no_temp_and_keeps_metadata(tmp_path, monkeypatch):
     after = jm.read_bytes(src)
     assert len(after) < len(before)
     assert _metadata_segments(after) == _metadata_segments(before)
-    assert ExifHandler.lost_tags(jm.find_exif_tiff(before), jm.find_exif_tiff(after)) == []
+    assert ExifHandler.lost_tags(jm.find_exif_tiff(before), jm.find_exif_tiff(after), {("Exif", jm.T_USERCOMMENT)}) == []
     assert list(p.name for p in tmp_path.iterdir()) == ["replace.jpg"]
     assert int(os.path.getmtime(src)) == mtime
 
@@ -507,3 +584,160 @@ def test_scan_skips_only_real_app_folder(tmp_path):
     (root / "Screenshot_1_com.compressphotofast.jpg").write_bytes(b"x")
     names = sorted(f.name for f in find_image_files(str(root)))
     assert names == ["Screenshot_1_com.compressphotofast.jpg"]
+
+
+# ------------------------------------- результат открывается декодером и маркирован
+
+def _decodes(path):
+    with Image.open(path) as im:
+        size = im.size
+        im.load()
+    return size
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_jpeg_output_decodes_and_is_marked(tmp_path, monkeypatch, in_place):
+    """Регрессия: таблицы и кадр исходника попадали перед таблицами результата —
+    файл не открывался никаким декодером, а без маркера пережимался заново."""
+    src = str(tmp_path / "IMG_0010.jpg")
+    _rich_jpeg(src)
+    size = _decodes(src)
+    monkeypatch.setattr(ImageCompressor, "is_compression_efficient", staticmethod(lambda a, b: True))
+
+    result = ImageCompressor.compress_image(src, Q, None if in_place else str(tmp_path / "out.jpg"))
+
+    assert result.success, result.message
+    out = result.saved_path
+    assert _decodes(out) == size
+    data = jm.read_bytes(out)
+    assert sum(1 for m, _ in jm.jpeg_header(data)[0] if m in jm.JPEG_SOF_MARKERS) == 1
+    assert ExifHandler.is_marker_skip(out) is True
+    assert ExifHandler.get_marker_file_size(out) == len(data)
+    assert ExifHandler.get_compression_info(out) == (True, Q, ExifHandler.get_compression_info(out)[2])
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_png_output_decodes_and_is_marked(tmp_path, monkeypatch, in_place):
+    src = str(tmp_path / "IMG_0011.png")
+    _rich_png(src)
+    size = _decodes(src)
+    monkeypatch.setattr(ImageCompressor, "is_compression_efficient", staticmethod(lambda a, b: True))
+
+    result = ImageCompressor.compress_image(src, Q, None if in_place else str(tmp_path / "out.png"))
+
+    assert result.success, result.message
+    out = result.saved_path
+    assert _decodes(out) == size
+    assert ExifHandler.is_marker_skip(out) is True
+    assert ExifHandler.get_marker_file_size(out) == os.path.getsize(out)
+
+
+def test_splice_refuses_two_frames(tmp_path):
+    plain = str(tmp_path / "plain.jpg")
+    _noise().save(plain, format="JPEG", quality=92)
+    data = jm.read_bytes(plain)
+    with pytest.raises(jm.MetadataError):
+        # все сегменты исходника, включая таблицы и кадр
+        jm.splice_jpeg_metadata(data, jm.jpeg_header(data)[0], None)
+
+
+# ------------------------- EXIF у предела APP1: превью жертвуется ради маркера
+
+def _near_limit_jpeg(path):
+    """JPEG с EXIF в ~40 байтах от предела APP1 и превью (IFD1) в конце блока."""
+    thumb = _thumb()
+    # большая строка в IFD0 добирает блок до предела (IFD0 + Exif, без IFD1)
+    filler = jm.MAX_APP_PAYLOAD - len(jm.EXIF_PREFIX) - 40 - len(thumb) - 200
+    changes = {
+        "0th": {piexif.ImageIFD.ImageDescription: jm.ascii_value("d" * filler),
+                piexif.ImageIFD.Orientation: (jm.SHORT, 1, (6).to_bytes(2, "big"))},
+        "Exif": {piexif.ExifIFD.DateTimeOriginal: jm.ascii_value("2015:04:05 06:07:08")},
+    }
+    tiff = bytearray(jm.strip_exif_prefix(jm.build_exif(None, changes)))
+    endian = jm._endian(bytes(tiff))
+    ifd0 = struct.unpack(endian + "L", tiff[4:8])[0]
+    count = struct.unpack(endian + "H", tiff[ifd0:ifd0 + 2])[0]
+    # IFD1 в конце: две записи (смещение и длина превью), затем данные превью
+    ifd1_offset = len(tiff)
+    thumb_offset = ifd1_offset + 2 + 12 * 2
+    tiff[ifd0 + 2 + 12 * count:ifd0 + 2 + 12 * count + 4] = struct.pack(endian + "L", ifd1_offset)
+    tiff += struct.pack(endian + "H", 2)
+    tiff += struct.pack(endian + "HHI4s", 0x0201, jm.LONG, 1, struct.pack(endian + "L", thumb_offset))
+    tiff += struct.pack(endian + "HHI4s", 0x0202, jm.LONG, 1, struct.pack(endian + "L", len(thumb)))
+    tiff += thumb
+    tiff = bytes(tiff)
+    assert tiff.endswith(thumb)
+    plain = path + ".plain"
+    _noise().save(plain, format="JPEG", quality=92)
+    data = jm.splice_jpeg_metadata(jm.read_bytes(plain), [], tiff)
+    os.remove(plain)
+    with open(path, "wb") as f:
+        f.write(data)
+    return tiff
+
+
+def test_marker_near_limit_drops_thumbnail_only(tmp_path):
+    src = str(tmp_path / "edge.jpg")
+    tiff = _near_limit_jpeg(src)
+    free = jm.MAX_APP_PAYLOAD - len(jm.EXIF_PREFIX) - len(tiff)
+    assert 0 < free < 400
+    thumb = jm.raw_ifds(tiff)["1st"]
+    assert thumb  # в исходнике есть превью
+
+    assert ExifHandler.add_compression_marker(src, 99) is True
+
+    after = jm.find_exif_tiff(jm.read_bytes(src))
+    assert len(jm.EXIF_PREFIX) + len(after) <= jm.MAX_APP_PAYLOAD
+    ifds = jm.raw_ifds(after)
+    assert "1st" not in ifds  # превью пожертвовано
+    lost = jm.lost_tags(tiff, after, {("Exif", jm.T_USERCOMMENT), *(("1st", t) for t in thumb)})
+    assert lost == []
+    assert piexif.load(after)["Exif"][piexif.ExifIFD.UserComment].startswith(b"CompressPhotoFast_Compressed")
+    assert ExifHandler.is_marker_skip(src) is True
+    with Image.open(src) as im:
+        im.load()
+
+
+def test_near_limit_without_trailing_thumbnail_still_refuses(tmp_path):
+    src = str(tmp_path / "edge2.jpg")
+    tiff = _near_limit_jpeg(src)
+    # превью не в конце: после него ещё байты — отрезать нельзя, файл не трогаем
+    tiff = tiff + b"\x00" * 64
+    plain = str(tmp_path / "p.jpg")
+    _noise().save(plain, format="JPEG", quality=92)
+    with open(src, "wb") as f:
+        f.write(jm.splice_jpeg_metadata(jm.read_bytes(plain), [], tiff))
+    before = jm.read_bytes(src)
+
+    assert ExifHandler.add_compression_marker(src, 99) is False
+    assert jm.read_bytes(src) == before
+
+
+def _duplicate_makernote_tiff(with_duplicate=True):
+    """Big-endian TIFF (как у Huawei) с двумя записями MakerNote в Exif IFD."""
+    first, note = b"Auto\x00", b"HUAWEI\x00" + b"\x00" * 208
+    entry = ">HHI4s"
+    count = 2 if with_duplicate else 1
+    exif_off = 8 + 2 + 12 * 2 + 4
+    vals_off = exif_off + 2 + 12 * count + 4
+    ifd0 = struct.pack(">H", 2) + struct.pack(entry, 0x010F, 2, 4, b"HUA\x00") \
+        + struct.pack(entry, 0x8769, 4, 1, struct.pack(">I", exif_off)) + b"\x00" * 4
+    exif = struct.pack(">H", count)
+    if with_duplicate:
+        exif += struct.pack(entry, 0x927C, 7, 5, struct.pack(">I", vals_off))
+    exif += struct.pack(entry, 0x927C, 7, len(note), struct.pack(">I", vals_off + len(first))) \
+        + b"\x00" * 4
+    return b"MM\x00\x2a\x00\x00\x00\x08" + ifd0 + exif + first + note
+
+
+def test_duplicate_tag_is_kept_and_its_loss_detected():
+    tiff = _duplicate_makernote_tiff()
+    marker = jm.undefined_value(b"CompressPhotoFast_Compressed:99:1:" + b"0" * 30)
+
+    built = jm.strip_exif_prefix(jm.build_exif(tiff, {"Exif": {jm.T_USERCOMMENT: marker}}))
+
+    assert jm.lost_tags(tiff, built, {("Exif", jm.T_USERCOMMENT)}) == []
+    assert jm._ifd_values(built)["Exif"][0x927C] == [b"Auto\x00", b"HUAWEI\x00" + b"\x00" * 208]
+    # результат, где дубль потерян, сверка после записи обязана забраковать
+    assert jm.lost_tags(tiff, _duplicate_makernote_tiff(with_duplicate=False),
+                        {("Exif", jm.T_USERCOMMENT)}) == ["Exif:0x927C"]
