@@ -1,5 +1,4 @@
 import os
-import sys
 from typing import Optional, List
 from pathlib import Path
 import concurrent.futures
@@ -46,9 +45,26 @@ from .multiprocessing_utils import (
     process_single_file_dry_run,
     process_single_file_date_fix,
 )
+from .run_log import RunLog, start_log, configure_worker_logging
 
 
 console = Console()
+
+
+def _consoles(log: Optional[RunLog]) -> list:
+    """Основная консоль + консоль журнала (если журнал открыт)."""
+    return [console, log.console] if log else [console]
+
+
+def _command_line(command: str, path: Path, **flags) -> str:
+    """Строка запуска для журнала: команда, путь и включённые флаги."""
+    parts = [command, str(path)]
+    for name, value in flags.items():
+        if value is True:
+            parts.append(f"--{name.replace('_', '-')}")
+        elif value and not isinstance(value, bool):
+            parts.append(f"--{name.replace('_', '-')} {value}")
+    return " ".join(parts)
 
 
 @click.group()
@@ -59,7 +75,7 @@ def cli():
 
 def show_confirmation(path: Path, quality: str, replace: bool, output_dir: Optional[str],
                       skip_screenshots: bool, skip_messenger: bool, force: bool,
-                      dry_run: bool) -> None:
+                      dry_run: bool, log: Optional[RunLog] = None) -> None:
     """Display confirmation with all settings before compression."""
     table = Table.grid(padding=(0, 1))
     table.add_column("Parameter", style="cyan")
@@ -80,8 +96,9 @@ def show_confirmation(path: Path, quality: str, replace: bool, output_dir: Optio
     table.add_row("Force re-compression", "Yes" if force else "No")
     table.add_row("Dry run", "Yes" if dry_run else "No")
 
-    console.print()
-    console.print(Panel(table, title="[bold]Compression Settings[/bold]", border_style="cyan"))
+    for out in _consoles(log):
+        out.print()
+        out.print(Panel(table, title="[bold]Compression Settings[/bold]", border_style="cyan"))
 
 
 @cli.command()
@@ -127,6 +144,11 @@ def show_confirmation(path: Path, quality: str, replace: bool, output_dir: Optio
     is_flag=True,
     help="Skip confirmation prompt",
 )
+@click.option(
+    "--log-file",
+    type=click.Path(),
+    help="Journal file (default: CompressPhotoFast/logs/ inside the target folder)",
+)
 def compress(
     path: Path,
     quality: str,
@@ -137,6 +159,7 @@ def compress(
     force: bool,
     dry_run: bool,
     yes: bool,
+    log_file: Optional[str],
 ):
     """Compress images in the specified path (file or directory)"""
 
@@ -150,15 +173,40 @@ def compress(
     }
     quality_value = quality_map[quality]
 
+    # Журнал: всё, что печатается по итогам запуска, дублируется в файл
+    log = start_log(log_file, str(path), "dry_run" if dry_run else "compress")
+    if log:
+        log.line(_command_line(
+            "compress", path, quality=quality, replace=replace, output_dir=output_dir,
+            skip_screenshots=skip_screenshots, skip_messenger=skip_messenger,
+            force=force, dry_run=dry_run,
+        ))
+        console.print(f"[dim]Log:[/dim] {log.path}")
+
     # Show confirmation and ask for permission (unless --yes flag is set)
     show_confirmation(path, quality, replace, output_dir, skip_screenshots,
-                      skip_messenger, force, dry_run)
+                      skip_messenger, force, dry_run, log)
 
     if not yes:
         if not click.confirm("Proceed with compression?"):
             console.print("[yellow]Operation cancelled by user[/yellow]")
+            if log:
+                log.close()
             return
         console.print()
+
+    try:
+        _compress(path, quality_value, replace, output_dir, skip_screenshots,
+                  skip_messenger, force, dry_run, log)
+    finally:
+        if log:
+            log.close()
+
+
+def _compress(path: Path, quality_value: int, replace: bool, output_dir: Optional[str],
+              skip_screenshots: bool, skip_messenger: bool, force: bool, dry_run: bool,
+              log: Optional[RunLog]) -> None:
+    """Тело команды compress; журнал уже открыт."""
 
     # Проверка поддержки HEIC и информирование пользователя
     from .compression import HEIC_SUPPORT_AVAILABLE
@@ -253,9 +301,9 @@ def compress(
     stats.start_timing()
 
     if dry_run:
-        _run_dry_run(files, quality_value, force, stats)
+        _run_dry_run(files, quality_value, force, stats, log)
     else:
-        _run_compression(files, quality_value, replace, output_dir, force, stats)
+        _run_compression(files, quality_value, replace, output_dir, force, stats, log)
 
     # Остановить отсчет времени после обработки
     stats.stop_timing()
@@ -280,11 +328,12 @@ def compress(
         # Если ничего не сжато, размер остается таким же
         stats.total_folder_size_after = stats.total_folder_size_before
 
-    stats.print_summary()
+    stats.print_summary(log.console if log else None)
 
 
 def _run_dry_run(
-    files: List[FileInfo], quality: int, force: bool, stats: CompressionStats
+    files: List[FileInfo], quality: int, force: bool, stats: CompressionStats,
+    log: Optional[RunLog] = None,
 ):
     """Show what would be compressed without actually compressing (multi-process)"""
 
@@ -301,6 +350,8 @@ def _run_dry_run(
     # Пропуски не печатаем строкой на файл (на 100+ тыс. файлов таблица
     # рендерится минутами) — считаем по причинам и выводим сводкой
     skip_counts: dict = {}
+    # Массовые причины пропуска в журнал пойдут сводкой, а не строкой на файл
+    bulk_reasons = {"Already compressed", "Already small", "Compression not efficient"}
 
     # Create a fixed-width column for progress descriptions to prevent flickering
     description_column = Column(width=60, overflow="ellipsis")
@@ -322,7 +373,8 @@ def _run_dry_run(
         # Use ProcessPoolExecutor for parallel processing (CPU-bound task)
         executor = concurrent.futures.ProcessPoolExecutor(
             max_workers=num_workers,
-            mp_context=multiprocessing.get_context('spawn')
+            mp_context=multiprocessing.get_context('spawn'),
+            initializer=configure_worker_logging,
         )
         
         try:
@@ -364,8 +416,15 @@ def _run_dry_run(
                             file_info.name, format_size(file_info.size), compressed_size_str,
                             "[green]Will compress[/green]", skip_reason
                         )
+                        if log:
+                            log.result("WILL_COMPRESS", file_info.path,
+                                       str(file_info.size),
+                                       str(test_result.compressed_size if test_result else 0),
+                                       message=skip_reason)
                     else:
                         skip_counts[skip_reason] = skip_counts.get(skip_reason, 0) + 1
+                        if log and skip_reason not in bulk_reasons:
+                            log.result("SKIP", file_info.path, message=skip_reason)
 
                 except Exception as e:
                     # Future raised exception (shouldn't happen due to try/except in worker)
@@ -381,6 +440,8 @@ def _run_dry_run(
                         skipped=True,
                         reason=f"Error: {e}"
                     )
+                    if log:
+                        log.result("ERROR", file_info.path, message=str(e))
 
                 # Update progress bar
                 progress.update(
@@ -395,7 +456,8 @@ def _run_dry_run(
             # Always shutdown executor, cancel futures on interrupt
             executor.shutdown(wait=False, cancel_futures=True)
 
-    console.print(table)
+    for out in _consoles(log):
+        out.print(table)
 
     if skip_counts:
         skip_table = Table(title="Dry Run - Skipped")
@@ -403,7 +465,8 @@ def _run_dry_run(
         skip_table.add_column("Files", justify="right")
         for reason, count in sorted(skip_counts.items(), key=lambda item: -item[1]):
             skip_table.add_row(reason or "-", str(count))
-        console.print(skip_table)
+        for out in _consoles(log):
+            out.print(skip_table)
 
 
 def _run_compression(
@@ -413,6 +476,7 @@ def _run_compression(
     output_dir: Optional[str],
     force: bool,
     stats: CompressionStats,
+    log: Optional[RunLog] = None,
 ):
     """Run actual compression with process pool for multi-core support"""
 
@@ -445,9 +509,10 @@ def _run_compression(
         # Use ProcessPoolExecutor for parallel processing (CPU-bound task)
         executor = concurrent.futures.ProcessPoolExecutor(
             max_workers=num_workers,
-            mp_context=multiprocessing.get_context('spawn')
+            mp_context=multiprocessing.get_context('spawn'),
+            initializer=configure_worker_logging,
         )
-        
+
         try:
             # Submit all tasks
             future_to_file = {
@@ -472,12 +537,18 @@ def _run_compression(
                     # Display result
                     if error_msg:
                         console.print(f"  [red]X[/red] {file_info.name}: {error_msg}")
+                        if log:
+                            log.result("ERROR", file_info.path, str(file_info.size),
+                                       message=error_msg.splitlines()[0])
                         # Add failure to stats
                         stats.add_result(
                             CompressionResult(False, file_info.size, 0, None, error_msg)
                         )
                     elif skipped:
                         console.print(f"  [yellow]-[/yellow] {file_info.name}: {skip_reason}")
+                        if log:
+                            log.result("SKIP", file_info.path, str(file_info.size),
+                                       message=skip_reason)
                         stats.add_result(
                             CompressionResult(False, file_info.size, 0),
                             skipped=True,
@@ -487,6 +558,9 @@ def _run_compression(
                         # успешно, но без новой копии: маркер неэффективного сжатия
                         # или копия уже существует — это пропуск, а не сжатие
                         console.print(f"  [yellow]-[/yellow] {file_info.name}: {result.message}")
+                        if log:
+                            log.result("SKIP", file_info.path, str(result.original_size),
+                                       str(result.compressed_size), message=result.message)
                         stats.add_result(
                             CompressionResult(False, file_info.size, 0),
                             skipped=True,
@@ -500,27 +574,47 @@ def _run_compression(
                             f"{format_size(result.compressed_size)} "
                             f"([green]{saved_percent:.1f}%[/green])"
                         )
+                        if log:
+                            log.result("COMPRESSED", file_info.path,
+                                       str(result.original_size),
+                                       str(result.compressed_size),
+                                       f"{saved_percent:.1f}%",
+                                       message=f"-> {result.saved_path}")
 
                         if hasattr(result, 'metadata_preserved') and not result.metadata_preserved:
                             if "PNG" in result.message:
                                 console.print(f"    [yellow]![/yellow] PNG file saved without EXIF metadata")
+                                if log:
+                                    log.result("WARNING", file_info.path,
+                                               message="PNG file saved without EXIF metadata")
                             else:
                                 console.print(f"    [yellow]![/yellow] Metadata loss detected")
+                                if log:
+                                    log.result("WARNING", file_info.path,
+                                               message="Metadata loss detected")
                                 if hasattr(result, 'metadata_details') and result.metadata_details:
                                     lost_tags = [tag for tag, (src, tgt, eq) in result.metadata_details.items()
                                                 if src and not tgt]
                                     if lost_tags:
                                         console.print(f"      Lost tags: {', '.join(lost_tags[:5])}...")
+                                        if log:
+                                            log.result("LOST_TAGS", file_info.path,
+                                                       message=", ".join(lost_tags))
 
                         stats.add_result(result)
                     elif result:
                         # Compression failed
                         console.print(f"  [red]X[/red] {file_info.name}: {result.message}")
+                        if log:
+                            log.result("FAILED", file_info.path, str(file_info.size),
+                                       message=result.message.splitlines()[0])
                         stats.add_result(result)
 
                 except Exception as e:
                     # Future raised exception (shouldn't happen due to try/except in worker)
                     console.print(f"  [red]X[/red] {file_info.name}: Process error: {e}")
+                    if log:
+                        log.result("ERROR", file_info.path, message=f"Process error: {e}")
                     stats.add_result(
                         CompressionResult(False, file_info.size, 0, None, str(e))
                     )
@@ -559,12 +653,18 @@ def _run_compression(
     is_flag=True,
     help="Skip confirmation prompt",
 )
+@click.option(
+    "--log-file",
+    type=click.Path(),
+    help="Journal file (default: CompressPhotoFast/logs/ inside the target folder)",
+)
 def fix_dates(
     path: Path,
     skip_screenshots: bool,
     skip_messenger: bool,
     dry_run: bool,
     yes: bool,
+    log_file: Optional[str],
 ):
     """Restore missing EXIF dates in images from filename, marker or mtime"""
     table = Table.grid(padding=(0, 1))
@@ -575,14 +675,35 @@ def fix_dates(
     table.add_row("Skip messenger photos", "Yes" if skip_messenger else "No")
     table.add_row("Dry run", "Yes" if dry_run else "No")
 
-    console.print()
-    console.print(Panel(table, title="[bold]Date Fix Settings[/bold]", border_style="cyan"))
+    log = start_log(log_file, str(path), "date_fix")
+    if log:
+        log.line(_command_line(
+            "fix-dates", path, skip_screenshots=skip_screenshots,
+            skip_messenger=skip_messenger, dry_run=dry_run,
+        ))
+        console.print(f"[dim]Log:[/dim] {log.path}")
+
+    for out in _consoles(log):
+        out.print()
+        out.print(Panel(table, title="[bold]Date Fix Settings[/bold]", border_style="cyan"))
 
     if not yes:
         if not click.confirm("Proceed with date fix?"):
             console.print("[yellow]Operation cancelled by user[/yellow]")
+            if log:
+                log.close()
             return
         console.print()
+
+    try:
+        _fix_dates(path, skip_screenshots, skip_messenger, dry_run, log)
+    finally:
+        if log:
+            log.close()
+
+
+def _fix_dates(path: Path, skip_screenshots: bool, skip_messenger: bool,
+               dry_run: bool, log: Optional[RunLog]) -> None:
 
     if path.is_file():
         ext = path.suffix.lower()
@@ -608,10 +729,11 @@ def fix_dates(
     console.print(f"[dim]Found {len(files)} images[/dim]")
     console.print()
 
-    _run_date_fix(files, dry_run)
+    _run_date_fix(files, dry_run, log)
 
 
-def _run_date_fix(files: List[FileInfo], dry_run: bool) -> None:
+def _run_date_fix(files: List[FileInfo], dry_run: bool,
+                  log: Optional[RunLog] = None) -> None:
     """Run date fix (or dry-run) with process pool for multi-core support."""
     num_workers = os.cpu_count() or 1
 
@@ -641,6 +763,7 @@ def _run_date_fix(files: List[FileInfo], dry_run: bool) -> None:
         executor = concurrent.futures.ProcessPoolExecutor(
             max_workers=num_workers,
             mp_context=multiprocessing.get_context("spawn"),
+            initializer=configure_worker_logging,
         )
 
         try:
@@ -655,6 +778,10 @@ def _run_date_fix(files: List[FileInfo], dry_run: bool) -> None:
                 try:
                     _, status, source, date_str, error_msg = future.result()
                     counts[status] = counts.get(status, 0) + 1
+
+                    if log and status in ("fixed", "failed"):
+                        log.result("FIXED" if status == "fixed" else "FAILED",
+                                   file_info.path, source, date_str, message=error_msg)
 
                     if dry_run and status == "fixed":
                         plans.append((str(file_info.path), source, date_str))
@@ -671,6 +798,8 @@ def _run_date_fix(files: List[FileInfo], dry_run: bool) -> None:
                     console.print(
                         f"  [red]X[/red] {file_info.name}: Process error: {e}"
                     )
+                    if log:
+                        log.result("FAILED", file_info.path, message=f"Process error: {e}")
 
                 progress.update(
                     task,
@@ -692,7 +821,8 @@ def _run_date_fix(files: List[FileInfo], dry_run: bool) -> None:
         plans_table.add_column("Date", style="yellow")
         for name, source, date_str in plans:
             plans_table.add_row(name, source, date_str)
-        console.print(plans_table)
+        for out in _consoles(log):
+            out.print(plans_table)
 
     summary.add_row("Scanned", str(len(files)))
     summary.add_row("Fixed", str(counts["fixed"]))
@@ -700,7 +830,8 @@ def _run_date_fix(files: List[FileInfo], dry_run: bool) -> None:
     summary.add_row("HEIC skipped", str(counts["heic"]))
     summary.add_row("No source", str(counts["no_source"]))
     summary.add_row("Failed", str(counts["failed"]))
-    console.print(summary)
+    for out in _consoles(log):
+        out.print(summary)
 
 
 @cli.command()

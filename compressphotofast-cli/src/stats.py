@@ -101,8 +101,8 @@ class CompressionStats:
             self.failed += 1
 
 
-    def print_summary(self):
-        """Print summary statistics table to console."""
+    def print_summary(self, *extra_consoles):
+        """Print summary statistics table to console (and to extra consoles — журнал)."""
         table = Table(title="Compression Summary")
         table.add_column("Metric", style="cyan")
         table.add_column("Value", style="magenta")
@@ -156,22 +156,23 @@ class CompressionStats:
             table.add_row("Saved", format_size(saved), style="green")
             table.add_row("Saved %", f"{saved_percent:.1f}%")
 
-        console.print(table)
+        for out in (console, *extra_consoles):
+            out.print(table)
 
-        if self.success > 0 and (self.metadata_preserved_count > 0 or self.metadata_lost_count > 0):
-            console.print("\n[bold]Metadata:[/bold]")
-            console.print(f"  • Files with preserved metadata: {self.metadata_preserved_count}")
-            console.print(f"  • Files with lost metadata: {self.metadata_lost_count}")
+            if self.success > 0 and (self.metadata_preserved_count > 0 or self.metadata_lost_count > 0):
+                out.print("\n[bold]Metadata:[/bold]")
+                out.print(f"  • Files with preserved metadata: {self.metadata_preserved_count}")
+                out.print(f"  • Files with lost metadata: {self.metadata_lost_count}")
 
-            if self.metadata_warnings:
-                console.print("\n[bold]Metadata warnings:[/bold]")
-                # Remove duplicates while preserving order (dict.fromkeys trick)
-                unique_warnings = list(dict.fromkeys(self.metadata_warnings))
-                for warning in unique_warnings[:10]:
-                    console.print(f"  • {warning}")
+                if self.metadata_warnings:
+                    out.print("\n[bold]Metadata warnings:[/bold]")
+                    # Remove duplicates while preserving order (dict.fromkeys trick)
+                    unique_warnings = list(dict.fromkeys(self.metadata_warnings))
+                    for warning in unique_warnings[:10]:
+                        out.print(f"  • {warning}")
 
-        if self.skipped_reasons:
-            console.print("\n[bold]Skipped reasons:[/bold]")
-            for reason, count in self.skipped_reasons.items():
-                console.print(f"  • {reason}: {count}")
+            if self.skipped_reasons:
+                out.print("\n[bold]Skipped reasons:[/bold]")
+                for reason, count in self.skipped_reasons.items():
+                    out.print(f"  • {reason}: {count}")
 

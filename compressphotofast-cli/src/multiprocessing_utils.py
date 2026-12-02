@@ -226,10 +226,10 @@ class ProcessSafeStats:
             # Fallback for single-process mode
             self._stats.add_result(result, skipped, reason)
 
-    def print_summary(self) -> None:
+    def print_summary(self, *extra_consoles) -> None:
         """Print summary statistics (called from main process only)."""
         # No lock needed - called from main process after all workers complete
-        self._stats.print_summary()
+        self._stats.print_summary(*extra_consoles)
 
     def start_timing(self) -> None:
         """Начать отсчет времени (только в главном процессе)."""
