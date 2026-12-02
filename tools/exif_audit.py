@@ -175,7 +175,10 @@ def list_files(root, cache_path):
             for line in f:
                 p, s, m = line.rstrip("\n").split("\t")
                 out.append((p, int(s), int(m)))
-        return out
+        # кэш другого корня (листинг того же имени для другой папки) не годится
+        if not out or _inside(out[0][0], root):
+            return out
+        log("  кэш листинга от другого корня — листинг заново")
     out = []
     stack = [root]
     scanned = 0
