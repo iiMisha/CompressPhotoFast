@@ -182,3 +182,10 @@ compressphotofast-cli/test_*.jpg
 # Журнал, принятый сервером логов (tools/log_receiver.py)
 /log
 /log.tmp
+
+# Python-окружение в корне проекта
+venv-win/
+
+# Локальные планы агентов и служебные отчёты
+.zcode/
+cleanup_manifest_*.csv
