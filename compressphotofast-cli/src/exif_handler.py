@@ -8,6 +8,8 @@ import piexif
 from PIL import Image
 
 from . import jpeg_metadata as jm
+from .date_parser import parse_date_ms
+from .date_sources_cli import folder_date_ms, parse_date_cli_extra_ms
 from .constants import (
     EXIF_COMPRESSION_MARKER,
     MARKER_SIZE_TOLERANCE_BYTES,
@@ -129,18 +131,16 @@ class ExifHandler:
         """
         TIFF-блок EXIF из HEIC через pillow-heif; None — EXIF нет/не прочитан.
 
-        pillow-heif при чтении сбрасывает EXIF Orientation в 1 (исходное
-        значение кладёт в info["original_orientation"]), пиксели не поворачивает.
-        Тег восстанавливается, иначе JPEG-копия вертикальных снимков
-        теряла бы ориентацию.
+        pillow-heif при чтении применяет повороты контейнера (irot/imir) к
+        пикселям и сбрасывает EXIF Orientation в 1 (исходное значение кладёт
+        в info["original_orientation"]). Пиксели JPEG-копии уже ориентированы,
+        поэтому Orientation остаётся 1 (как Android: ImageDecoder поворачивает
+        HEIC и ориентация не переносится). Восстановление тега поворачивало
+        бы вертикальные снимки второй раз.
         """
         try:
             with Image.open(file_path) as img:
-                tiff = jm.strip_exif_prefix(img.info.get("exif"))
-                original = img.info.get("original_orientation")
-            if original not in (None, 1):
-                tiff = jm.set_short_tag(tiff, "0th", jm.T_ORIENTATION, int(original))
-            return tiff
+                return jm.strip_exif_prefix(img.info.get("exif"))
         except Exception as e:
             logger.debug(f"HEIC EXIF не прочитан {file_path}: {e}")
             return None
@@ -391,6 +391,36 @@ class ExifHandler:
         return piexif.GPSIFD.GPSDateStamp in gps
 
     @staticmethod
+    def missing_date_source(name: str, path: str,
+                            mtime_ms: Optional[int]) -> Tuple[Optional[int], str, bool]:
+        """
+        Дата для файла без единой даты в EXIF: (epoch ms, источник,
+        ставить ли DateTimeOriginal). Источники по приоритету — как в fix-dates:
+        имя файла → timestamp маркера сжатия → дата из имени папки → mtime.
+        Имя файла — единственный источник с реальной датой съёмки, поэтому
+        только он даёт DateTimeOriginal. None — даты нет (нет и mtime).
+        """
+        parsed = parse_date_ms(name)
+        if parsed is None:
+            # CLI-расширение: старотелефонные форматы имён (Siemens/Meizu/Lenovo)
+            parsed = parse_date_cli_extra_ms(name)
+        if parsed is not None:
+            return parsed, "filename", True
+
+        # Заглушки (0) не источник
+        _, _, marker_timestamp = ExifHandler.get_compression_info(path)
+        if marker_timestamp > 0:
+            return marker_timestamp, "marker", False
+
+        folder_ms = folder_date_ms(path)
+        if folder_ms is not None:
+            return folder_ms, "folder", False
+
+        if mtime_ms is not None and mtime_ms > 0:
+            return mtime_ms, "mtime", False
+        return None, "", False
+
+    @staticmethod
     def _backfill_missing_dates(exif_dict: dict, mtime: float) -> None:
         """
         Добавляет DateTime и DateTimeDigitized из даты модификации файла,
@@ -481,11 +511,16 @@ class ExifHandler:
     @staticmethod
     def backfill_missing_dates(file_path: str) -> bool:
         """
-        Запись только дат из mtime файла (DateTime + DateTimeDigitized),
-        без DateTimeOriginal — обёртка write_missing_dates.
+        Запись дат файлу без дат (обёртка write_missing_dates): источник —
+        missing_date_source (имя файла → маркер → папка → mtime).
         """
-        mtime_ms = int(os.path.getmtime(file_path) * 1000)
-        return ExifHandler.write_missing_dates(file_path, mtime_ms, False)
+        date_ms, _, include_original = ExifHandler.missing_date_source(
+            os.path.basename(file_path), file_path,
+            int(os.path.getmtime(file_path) * 1000),
+        )
+        if date_ms is None:
+            return False
+        return ExifHandler.write_missing_dates(file_path, date_ms, include_original)
 
     @staticmethod
     def add_compression_marker(
@@ -494,13 +529,18 @@ class ExifHandler:
         source_exif: Optional[dict] = None,
         original_size: Optional[int] = None,
         date_source_mtime: Optional[float] = None,
+        date_source_ms: Optional[int] = None,
+        include_datetime_original: Optional[bool] = None,
     ) -> bool:
         """
         Add compression marker to file, preserving all source metadata.
 
         В UserComment пишется маркер; если в EXIF файла нет ни одной даты,
-        добавляются DateTime/DateTimeDigitized из mtime файла (семантическое
-        соответствие Android writeSkipMarker). Прочие теги, превью и все
+        добавляются DateTime/DateTimeDigitized (гарантия дат, как Android
+        writeSkipMarker). Источник даты — missing_date_source (имя файла →
+        маркер → папка → mtime); date_source_ms/include_datetime_original
+        задают готовый результат (для перезаписи, когда mtime исходника
+        снят до записи). Прочие теги, превью и все
         прочие сегменты/чанки файла остаются байт в байт прежними: EXIF берётся
         из самого файла, `source_exif` не используется для записи (словарь
         piexif неполон) и оставлен совместимости ради.
@@ -516,6 +556,10 @@ class ExifHandler:
                 the current file size, e.g. for inefficient-skip markers)
             date_source_mtime: Optional mtime источника дат (например, mtime
                 исходника, снятый до перезаписи файла)
+            date_source_ms: готовый источник даты (epoch ms) или None —
+                определяется по file_path и mtime
+            include_datetime_original: ставить ли DateTimeOriginal вместе
+                с date_source_ms
 
         Returns:
             True if marker added successfully, False otherwise
@@ -531,14 +575,25 @@ class ExifHandler:
             marker_orig_size = (original_size if original_size and original_size > 0
                                 else len(data))
             timestamp = int(datetime.now().timestamp() * 1000)
+            if date_source_ms is None:
+                date_source_ms, _, include_datetime_original = (
+                    ExifHandler.missing_date_source(
+                        os.path.basename(file_path), file_path,
+                        int(file_mtime * 1000) if file_mtime else None,
+                    )
+                )
 
             def render(marker_size: int) -> bytes:
                 marker = ExifHandler._build_marker(quality, timestamp, marker_size, marker_orig_size)
                 changes: Dict[str, Dict[int, tuple]] = {"0th": {}, "Exif": {}}
                 if not jm.has_any_date(tiff):
-                    date_str = datetime.fromtimestamp(file_mtime).strftime("%Y:%m:%d %H:%M:%S")
-                    changes["0th"][jm.T_DATETIME] = jm.ascii_value(date_str)
-                    changes["Exif"][jm.T_DATETIME_DIGITIZED] = jm.ascii_value(date_str)
+                    if date_source_ms is not None:
+                        date_str = datetime.fromtimestamp(
+                            date_source_ms / 1000).strftime("%Y:%m:%d %H:%M:%S")
+                        changes["0th"][jm.T_DATETIME] = jm.ascii_value(date_str)
+                        changes["Exif"][jm.T_DATETIME_DIGITIZED] = jm.ascii_value(date_str)
+                        if include_datetime_original:
+                            changes["Exif"][jm.T_DATETIME_ORIGINAL] = jm.ascii_value(date_str)
                 changes["Exif"][jm.T_USERCOMMENT] = jm.undefined_value(marker.encode("utf-8"))
                 return ExifHandler._render_with_tiff(data, tiff, changes)
 

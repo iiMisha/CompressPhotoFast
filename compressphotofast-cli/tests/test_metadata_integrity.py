@@ -533,10 +533,13 @@ def test_heic_to_jpeg_keeps_exif_and_icc(tmp_path):
     lost = ExifHandler.lost_tags(src_tiff, dst_tiff, {("Exif", jm.T_USERCOMMENT)})
     ifds = jm.raw_ifds(dst_tiff)
     assert ifds["0th"][piexif.ImageIFD.Make] == b"TestMake\x00"
-    # pillow-heif при чтении сбрасывает Orientation в 1, исходное значение (6,
-    # записанное им же в irot) восстанавливается из info["original_orientation"]
-    assert jm.raw_ifds(src_tiff)["0th"][jm.T_ORIENTATION] == (6).to_bytes(2, "big")
-    assert ifds["0th"][jm.T_ORIENTATION] == (6).to_bytes(2, "big")
+    # pillow-heif поворачивает пиксели по irot и сбрасывает Orientation в 1;
+    # копия хранит уже ориентированные пиксели — тег остаётся 1, иначе снимок
+    # показывался повёрнутым второй раз
+    with Image.open(src) as heic_img, Image.open(out) as jpg_img:
+        assert jpg_img.size == heic_img.size
+    assert jm.raw_ifds(src_tiff)["0th"][jm.T_ORIENTATION] == (1).to_bytes(2, "big")
+    assert ifds["0th"][jm.T_ORIENTATION] == (1).to_bytes(2, "big")
     assert ifds["Exif"][piexif.ExifIFD.DateTimeOriginal] == b"2015:04:05 06:07:08\x00"
     assert "GPS" in ifds and ifds["GPS"] == jm.raw_ifds(src_tiff)["GPS"]
     assert not lost
@@ -548,8 +551,8 @@ def test_heic_to_jpeg_keeps_exif_and_icc(tmp_path):
 
 
 @pytest.mark.skipif(not HEIC_SUPPORT_AVAILABLE, reason="pillow-heif недоступен")
-def test_heic_orientation_restored_from_pillow_heif(tmp_path, monkeypatch):
-    """pillow-heif сбрасывает EXIF Orientation в 1 и кладёт исходное в info."""
+def test_heic_orientation_not_restored_from_pillow_heif(tmp_path, monkeypatch):
+    """Orientation не восстанавливается: пиксели pillow-heif уже повернул."""
     exif = piexif.dump({"0th": {piexif.ImageIFD.Make: b"M", piexif.ImageIFD.Orientation: 6},
                         "Exif": {}})
     reset = piexif.dump({"0th": {piexif.ImageIFD.Make: b"M", piexif.ImageIFD.Orientation: 1},
@@ -567,13 +570,11 @@ def test_heic_orientation_restored_from_pillow_heif(tmp_path, monkeypatch):
     monkeypatch.setattr(Image, "open", lambda path: FakeHeif())
     tiff = ExifHandler.read_heic_tiff(str(tmp_path / "x.heic"))
     ifds = jm.raw_ifds(tiff)
-    assert ifds["0th"][jm.T_ORIENTATION] == (6).to_bytes(2, "big")
+    assert ifds["0th"][jm.T_ORIENTATION] == (1).to_bytes(2, "big")
     assert ifds["0th"][piexif.ImageIFD.Make] == b"M\x00"
-    # HEIC без EXIF, но с ориентацией
+    # HEIC без EXIF, но с ориентацией: EXIF не выдумывается
     FakeHeif.info = {"exif": None, "original_orientation": 8}
-    tiff = ExifHandler.read_heic_tiff(str(tmp_path / "y.heic"))
-    # TIFF создан заново, little-endian
-    assert jm.raw_ifds(tiff)["0th"][jm.T_ORIENTATION] == (8).to_bytes(2, "little")
+    assert ExifHandler.read_heic_tiff(str(tmp_path / "y.heic")) is None
 
 
 # ------------------------------------------------------------- проверка

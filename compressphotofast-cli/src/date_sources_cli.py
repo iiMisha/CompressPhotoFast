@@ -1,7 +1,8 @@
 """
 CLI-расширение источников дат для fix-dates — поверх Android-контракта.
 
-Используется ТОЛЬКО командой fix-dates, когда базовый parse_date_ms имя не
+Используется командой fix-dates и дописыванием дат при сжатии (общая
+цепочка источников — ExifHandler.missing_date_source), когда базовый parse_date_ms имя не
 распознал; общий date_parser.py и Android FileNameDateParser не меняются
 (инварианты сжатия/паритета в AGENTS.md, раздел «Восстановление EXIF-дат»).
 

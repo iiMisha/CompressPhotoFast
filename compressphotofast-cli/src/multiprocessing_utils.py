@@ -10,8 +10,6 @@ from traceback import format_exc
 from datetime import datetime
 
 from .compression import ImageCompressor, CompressionResult
-from .date_parser import parse_date_ms
-from .date_sources_cli import folder_date_ms, parse_date_cli_extra_ms
 from .exif_handler import ExifHandler
 from .file_utils import FileInfo, is_already_small
 
@@ -135,33 +133,11 @@ def process_single_file_date_fix(
         if ExifHandler._has_any_date(exif_dict):
             return (file_info, "already_ok", "", "", "")
 
-        date_ms: Optional[int] = None
-        source = ""
-        include_original = False
-
-        parsed = parse_date_ms(file_info.name)
-        if parsed is None:
-            # CLI-расширение: старотелефонные форматы имён (Siemens/Meizu/Lenovo)
-            parsed = parse_date_cli_extra_ms(file_info.name)
-        if parsed is not None:
-            date_ms = parsed
-            source = "filename"
-            include_original = True
-        else:
-            # Timestamp маркера сжатия — миллисекунды; заглушки (0) не источник
-            _, _, marker_timestamp = ExifHandler.get_compression_info(path)
-            if marker_timestamp > 0:
-                date_ms = marker_timestamp
-                source = "marker"
-            else:
-                # CLI-расширение: дата из имени папки (YYYY / YYYY_MM / YYYY_MM_DD…)
-                folder_ms = folder_date_ms(path)
-                if folder_ms is not None:
-                    date_ms = folder_ms
-                    source = "folder"
-                elif file_info.mtime > 0:
-                    date_ms = int(file_info.mtime * 1000)
-                    source = "mtime"
+        # Цепочка общая с дописыванием дат при сжатии
+        # (ExifHandler.missing_date_source)
+        date_ms, source, include_original = ExifHandler.missing_date_source(
+            file_info.name, path, int(file_info.mtime * 1000) if file_info.mtime > 0 else None
+        )
 
         if date_ms is None:
             return (file_info, "no_source", "", "", "")

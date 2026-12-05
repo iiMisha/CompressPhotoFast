@@ -232,17 +232,21 @@ class ImageCompressor:
         return jm.splice_jpeg_metadata(dst_data, source_meta, tiff)
 
     @staticmethod
-    def _output_tiff(source_tiff: Optional[bytes], source_mtime: Optional[float],
+    def _output_tiff(source_tiff: Optional[bytes],
+                     date_source: Tuple[Optional[int], bool],
                      marker: Optional[dict] = None) -> Optional[bytes]:
         """
-        EXIF копии: исходный TIFF-блок плюс даты из mtime, если дат нет
-        (гарантия дат в копии), плюс маркер сжатия.
+        EXIF копии: исходный TIFF-блок плюс даты (гарантия дат в копии),
+        если дат нет, плюс маркер сжатия. date_source — (epoch ms,
+        ставить ли DateTimeOriginal) из ExifHandler.missing_date_source.
         """
         changes: Dict[str, Dict[int, tuple]] = {"0th": {}, "Exif": {}}
-        if source_mtime is not None and not jm.has_any_date(source_tiff):
-            date_str = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(source_mtime))
+        if date_source[0] is not None and not jm.has_any_date(source_tiff):
+            date_str = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(date_source[0] / 1000))
             changes["0th"][jm.T_DATETIME] = jm.ascii_value(date_str)
             changes["Exif"][jm.T_DATETIME_DIGITIZED] = jm.ascii_value(date_str)
+            if date_source[1]:
+                changes["Exif"][jm.T_DATETIME_ORIGINAL] = jm.ascii_value(date_str)
         if marker is not None:
             changes["Exif"][jm.T_USERCOMMENT] = jm.undefined_value(
                 marker["text"].encode("utf-8")
@@ -310,6 +314,13 @@ class ImageCompressor:
             # HEIC определяется по исходному расширению: при перезаписи file_path
             # может стать JPEG-контентом до проверки эффективности
             source_is_heic = ExifHandler.is_heic_file(file_path)
+            # Источник дат для файла без дат: по исходному пути и его mtime
+            # (имя файла → маркер → папка → mtime) — до любой записи
+            date_ms, _, include_original = ExifHandler.missing_date_source(
+                os.path.basename(file_path), file_path,
+                int(source_mtime * 1000) if source_mtime is not None else None,
+            )
+            date_source = (date_ms, include_original)
 
             # EXIF и метаданные контейнера исходника читаются до любой записи.
             # Нечитаемая структура — отказ: файл не трогаем.
@@ -367,7 +378,7 @@ class ImageCompressor:
                 elif preserve_exif:
                     marker = {"text": marker_text} if marker_text is not None else None
                     tiff = ImageCompressor._output_tiff(
-                        source_tiff if preserve_exif else None, source_mtime, marker
+                        source_tiff if preserve_exif else None, date_source, marker
                     )
                 return ImageCompressor._splice(
                     jm.read_bytes(target), container, source_meta, tiff
@@ -420,7 +431,9 @@ class ImageCompressor:
                 _remove_quietly(target)
                 # Маркер неэффективного сжатия; все прочие метаданные не трогаются
                 ok = ExifHandler.add_compression_marker(
-                    file_path, 99, original_size=original_size, date_source_mtime=source_mtime
+                    file_path, 99, original_size=original_size,
+                    date_source_ms=date_source[0],
+                    include_datetime_original=date_source[1],
                 )
                 if not ok:
                     return CompressionResult(
