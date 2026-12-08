@@ -14,6 +14,8 @@ import com.compressphotofast.data.MediaStoreUtil
 import com.compressphotofast.data.BackupRecoveryHelper
 import com.compressphotofast.data.OptimizedCacheUtil
 import com.compressphotofast.data.SettingsManager
+import com.compressphotofast.data.UriProcessingTracker
+import com.compressphotofast.domain.CompressionWorkScheduler
 import com.compressphotofast.service.MonitoringController
 import com.compressphotofast.worker.GalleryReconciliationWorker
 import com.compressphotofast.debug.DebugLogTools
@@ -75,6 +77,11 @@ class CompressPhotoApp : Application(), Configuration.Provider {
 
         logPreviousExitForDebug()
 
+        // Одноразовая миграция: очередь per-URI работ (в т.ч. 17 тыс. ручного батча)
+        // деградирует БД WorkManager — при первом старте новой версии отменяется
+        // целиком; потерянные отложенные auto-работы догоняет HISTORY-скан.
+        purgeLegacyBatchQueueOnce()
+
         // Холодный старт может быть вызван WorkManager/JobScheduler после LMK
         // (в т.ч. самим periodic reconciliation); лимит HISTORY (12 ч) проверяет schedule.
         // Сначала обеспечиваем Job, затем best-effort пробуем вернуть FGS.
@@ -87,6 +94,29 @@ class CompressPhotoApp : Application(), Configuration.Provider {
         // (kill, OOM, crash, перезагрузка). Запускается при каждом холодном старте,
         // независимо от того, включено ли автосжатие (foreground-сервис может не работать).
         performPostCrashCleanup()
+    }
+
+    /**
+     * Одноразовая отмена старой очереди работ сжатия (см. [CompressionWorkScheduler.purgeLegacyBatchQueue]).
+     * Отметка HISTORY-скана сбрасывается, чтобы catch-up (ставится после очистки) нашёл
+     * файлы, чьи отложенные auto-работы были отменены. Повторный вход исключает флаг.
+     */
+    private fun purgeLegacyBatchQueueOnce() {
+        if (settingsManager.isLegacyBatchQueuePurged()) return
+        appScope.launch(Dispatchers.IO) {
+            val scheduler = CompressionWorkScheduler(
+                applicationContext,
+                WorkManager.getInstance(applicationContext),
+                settingsManager,
+                UriProcessingTracker.getInstance(applicationContext)
+            )
+            val purged = scheduler.purgeLegacyBatchQueue()
+            if (purged) {
+                settingsManager.setLegacyBatchQueuePurged(true)
+                settingsManager.setLastHistoryScanTimestamp(0L)
+                GalleryReconciliationWorker.schedule(applicationContext, catchUp = true)
+            }
+        }
     }
 
     /**

@@ -10,6 +10,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.compressphotofast.R
 import com.compressphotofast.domain.CompressImageUseCase
+import com.compressphotofast.domain.CompressionWorkScheduler
 import com.compressphotofast.util.Constants
 import com.compressphotofast.data.UriProcessingTracker
 import com.compressphotofast.data.PendingItemException
@@ -28,11 +29,19 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
+import java.io.File
 
 /**
- * Worker для сжатия изображений в фоновом режиме
+ * Worker для сжатия изображений в фоновом режиме.
+ *
+ * Два режима:
+ * - одиночный URI (auto, одиночная ручная работа, legacy per-URI) — [doWork] обрабатывает
+ *   один URI, retry через [Result.retry];
+ * - ручной батч (input содержит [Constants.WORK_BATCH_FILE]) — один WorkSpec идёт по
+   * файлу списка URI с курсором; тысячи per-URI работ деградируют БД WorkManager.
  */
 @HiltWorker
 class ImageCompressionWorker @AssistedInject constructor(
@@ -43,7 +52,8 @@ class ImageCompressionWorker @AssistedInject constructor(
     private val executionGate: CompressionExecutionGate,
     private val imageProcessingChecker: ImageProcessingChecker,
     private val compressionEvents: CompressionEvents,
-    private val compressImage: CompressImageUseCase
+    private val compressImage: CompressImageUseCase,
+    private val compressionWorkScheduler: CompressionWorkScheduler
 ) : CoroutineWorker(context, workerParams) {
 
     companion object {
@@ -61,6 +71,16 @@ class ImageCompressionWorker @AssistedInject constructor(
         /** Разрешён ли ещё один запуск после попытки [runAttemptCount] (0-based). */
         internal fun shouldRetry(runAttemptCount: Int, maxAttempts: Int = MAX_TRANSIENT_ATTEMPTS): Boolean =
             runAttemptCount + 1 < maxAttempts
+
+        /**
+         * Foreground (setForeground) нужен только одиночной ручной работе: автоматические
+         * и работы батча идут без него. Тысячи коротких setForeground гоняют
+         * SystemForegroundService в stop/start и роняли процесс
+         * (ForegroundServiceDidNotStartInTimeException); приоритет процесса держит FGS
+         * мониторинга, прогресс батча — в подписи FAB.
+         */
+        internal fun shouldShowForeground(workOrigin: String?, batchId: String?): Boolean =
+            workOrigin == "MANUAL" && batchId.isNullOrEmpty()
     }
 
     // Переопределяем поле applicationContext для удобного доступа
@@ -72,49 +92,188 @@ class ImageCompressionWorker @AssistedInject constructor(
 
     // Максимальное разрешение по большей стороне (0 — исходное разрешение)
     private val maxResolution = inputData.getInt(Constants.WORK_MAX_RESOLUTION, Constants.DEFAULT_MAX_RESOLUTION)
-    
+
     // ID батча для группировки результатов (может быть null для старых задач)
     private val batchId = inputData.getString(Constants.WORK_BATCH_ID)
     private val workOrigin = inputData.getString(Constants.WORK_ORIGIN)
         ?: if (batchId.isNullOrEmpty()) "AUTO" else "MANUAL"
-    private var markRecentlyProcessed = false
-    // Исход этой попытки уже записан в батч: повторная запись (например, отмена после результата) не нужна
-    private var batchOutcomeReported = false
-    // Имя файла из последнего снимка MediaStore — для отчёта в батч без повторного запроса
-    private var snapshotDisplayName: String? = null
 
+    /**
+     * Состояние обработки одного URI: отчёт в батч выполняется ровно раз за попытку,
+     * пометка «недавно обработан» и имя файла из последнего снимка MediaStore —
+     * локальны для URI (в пакетном режиме URI много).
+     */
+    private class UriRunState(val batchId: String?) {
+        var batchOutcomeReported = false
+        var markRecentlyProcessed = false
+        var snapshotDisplayName: String? = null
+    }
+
+    /** Итог обработки одного URI. */
+    private sealed class UriOutcome {
+        /** Попытка завершена; отчёт в батч уже сделан (или не требуется). */
+        class Finished(val result: Result) : UriOutcome()
+
+        /** Transient-сбой: одиночная работа повторяет попытку, в батче ставится retry-работа. */
+        class Retry(
+            val reason: String,
+            val error: Throwable?,
+            val maxAttempts: Int = MAX_TRANSIENT_ATTEMPTS
+        ) : UriOutcome()
+    }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val batchFilePath = inputData.getString(Constants.WORK_BATCH_FILE)
+        if (batchFilePath != null) {
+            return@withContext processBatch(batchFilePath)
+        }
+        val discoveredAt = inputData.getLong(Constants.WORK_DISCOVERED_AT, 0L)
+        val enqueuedAt = inputData.getLong(Constants.WORK_ENQUEUED_AT, 0L)
         LogUtil.processDebug(
             "ImageCompressionWorker.doWork() НАЧАЛО: uri=${inputData.getString(Constants.WORK_INPUT_IMAGE_URI)}, " +
-                "origin=$workOrigin, discoveredAt=${inputData.getLong(Constants.WORK_DISCOVERED_AT, 0L)}, " +
-                "enqueuedAt=${inputData.getLong(Constants.WORK_ENQUEUED_AT, 0L)}, attempt=$runAttemptCount"
+                "origin=$workOrigin, discoveredAt=$discoveredAt, enqueuedAt=$enqueuedAt, attempt=$runAttemptCount"
         )
+        val state = UriRunState(batchId)
+        val imageUri = inputData.getString(Constants.WORK_INPUT_IMAGE_URI)?.let(Uri::parse)
+        val outcome = try {
+            if (imageUri == null) {
+                LogUtil.processInfo("URI не задан")
+                reportBatchOutcome(CompressionBatchTracker.Status.FAILED, null, state)
+                UriOutcome.Finished(Result.failure())
+            } else {
+                processUri(imageUri, runAttemptCount, state)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // Отмена корутины (WorkManager отменил задачу / shutdown).
+            // WorkManager интерпретирует это как отмену, а не как failure.
+            // Батч отчитывается сразу, иначе ждёт таймаут 120 с.
+            LogUtil.processDebug("Сжатие отменено (CancellationException) для $imageUri")
+            reportBatchOutcome(CompressionBatchTracker.Status.FAILED, imageUri, state)
+            throw e
+        }
+        when (outcome) {
+            is UriOutcome.Finished -> outcome.result
+            is UriOutcome.Retry -> retryResult(imageUri, outcome, state, runAttemptCount)
+        }
+    }
+
+    /**
+     * Одиночный режим: маппит [UriOutcome.Retry] в bounded retry WorkManager.
+     * При исчерпании попыток батч получает FAILED.
+     */
+    private fun retryResult(
+        uri: Uri?,
+        outcome: UriOutcome.Retry,
+        state: UriRunState,
+        baseAttempt: Int
+    ): Result {
+        val attempt = baseAttempt + 1
+        if (shouldRetry(baseAttempt, outcome.maxAttempts)) {
+            LogUtil.warning(uri, "Сжатие", "Transient attempt $attempt/${outcome.maxAttempts}: ${outcome.reason}")
+            outcome.error?.let { LogUtil.error(uri, "Сжатие", "Transient detail", it) }
+            return Result.retry()
+        }
+        LogUtil.warning(uri, "Сжатие", "Transient retry исчерпан ($attempt): ${outcome.reason}")
+        outcome.error?.let { LogUtil.error(uri, "Сжатие", "Transient detail", it) }
+        reportBatchOutcome(CompressionBatchTracker.Status.FAILED, uri, state)
+        return Result.failure()
+    }
+
+    /**
+     * Пакетный режим: идёт по файлу списка URI, каждый обрабатывает той же логикой
+     * [processUri]. Курсор сохраняется после каждого URI — после отмены/kill работа
+     * продолжается с места остановки. Transient-сбои уходят в одиночные retry-работы
+     * с тем же batchId (отчёт в батч делают они), поэтому очередь WorkManager
+     * остаётся короткой.
+     */
+    private suspend fun processBatch(batchFilePath: String): Result = withContext(Dispatchers.IO) {
+        val listFile = File(batchFilePath)
+        val posFile = File("$batchFilePath.pos")
+        val lines = try {
+            listFile.readLines().filter { it.isNotBlank() }
+        } catch (e: Exception) {
+            LogUtil.error(null, "ПАКЕТНЫЙ БАТЧ", "Не удалось прочитать список URI: $batchFilePath", e)
+            listFile.delete()
+            posFile.delete()
+            return@withContext Result.failure()
+        }
+        var cursor = if (posFile.exists()) {
+            posFile.readText().trim().toIntOrNull() ?: 0
+        } else 0
+        LogUtil.processInfo(
+            "Пакетная работа: с $cursor по ${lines.size} из $batchFilePath " +
+                "(batch=$batchId, origin=$workOrigin)"
+        )
+        val discoveredAt = inputData.getLong(Constants.WORK_DISCOVERED_AT, 0L)
+        try {
+            while (cursor < lines.size) {
+                ensureActive()
+                val imageUri = Uri.parse(lines[cursor])
+                LogUtil.processDebug(
+                    "ImageCompressionWorker.doWork() НАЧАЛО: uri=$imageUri, origin=$workOrigin, " +
+                        "batch=$batchId, позиция ${cursor + 1}/${lines.size}, attempt=0"
+                )
+                val state = UriRunState(batchId)
+                val outcome = try {
+                    processUri(imageUri, 0, state)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    LogUtil.processDebug("Сжатие отменено (CancellationException) для $imageUri")
+                    reportBatchOutcome(CompressionBatchTracker.Status.FAILED, imageUri, state)
+                    throw e
+                }
+                when (outcome) {
+                    is UriOutcome.Finished -> {}
+                    is UriOutcome.Retry -> {
+                        LogUtil.warning(imageUri, "Сжатие", "Transient: ${outcome.reason}; ставлю retry-работу")
+                        compressionWorkScheduler.enqueueRetryUris(
+                            listOf(imageUri), batchId.orEmpty(),
+                            compressionQuality, maxResolution, discoveredAt
+                        )
+                    }
+                }
+                cursor += 1
+                writeBatchCursor(posFile, cursor)
+            }
+        } finally {
+            if (cursor >= lines.size) {
+                listFile.delete()
+                posFile.delete()
+            }
+        }
+        Result.success()
+    }
+
+    /** Курсор пакетной работы: позиция следующего необработанного URI. */
+    private fun writeBatchCursor(posFile: File, cursor: Int) {
+        try {
+            posFile.writeText(cursor.toString())
+        } catch (e: Exception) {
+            LogUtil.warning(null, "ПАКЕТНЫЙ БАТЧ", "Не удалось сохранить курсор: ${e.message}")
+        }
+    }
+
+    /**
+     * Обработка одного URI. Все [Result] имеют смысл только для одиночного режима —
+     * в пакетном используется сам факт [UriOutcome.Finished]/[UriOutcome.Retry].
+     */
+    private suspend fun processUri(
+        imageUri: Uri,
+        baseAttempt: Int,
+        state: UriRunState
+    ): UriOutcome {
         var isLockOwner = false
         var isExecutionGateOwner = false
-        val uriStringInput = inputData.getString(Constants.WORK_INPUT_IMAGE_URI)
-        val globalImageUri = if (uriStringInput != null) Uri.parse(uriStringInput) else null
         try {
-            // Получаем параметры задачи
-            val uriString = inputData.getString(Constants.WORK_INPUT_IMAGE_URI)
-            if (uriString.isNullOrEmpty()) {
-                LogUtil.processInfo("URI не задан")
-                reportBatchOutcome(CompressionBatchTracker.Status.FAILED)
-                return@withContext Result.failure()
-            }
-
-            val imageUri = Uri.parse(uriString)
-
             // Durable enqueue не владеет process-local lock. Владелец определяется
             // только фактическим Worker, включая legacy WorkSpec.
             val addedToProcessing = uriProcessingTracker.addProcessingUriSafe(imageUri, "ImageCompressionWorker")
-            
+
             isLockOwner = addedToProcessing
             if (!addedToProcessing) {
                 LogUtil.processDebug("URI уже обрабатывается другим потоком, пропускаем Worker: $imageUri")
                 // Результат за этот URI даёт владелец lock; батч получает SKIPPED, а не ждёт таймаут
-                reportBatchOutcome(CompressionBatchTracker.Status.SKIPPED)
-                return@withContext Result.success() // success чтобы не блокировать цепочку WorkManager
+                reportBatchOutcome(CompressionBatchTracker.Status.SKIPPED, imageUri, state)
+                return UriOutcome.Finished(Result.success()) // success чтобы не блокировать цепочку WorkManager
             }
 
             // Существование, pending и остальные метаданные — одним запросом MediaStore
@@ -124,10 +283,10 @@ class ImageCompressionWorker @AssistedInject constructor(
                 throw e
             } catch (e: Exception) {
                 LogUtil.error(imageUri, "Ранняя проверка", "Ошибка при проверке существования", e)
-                reportBatchOutcome(CompressionBatchTracker.Status.FAILED)
-                return@withContext Result.failure()
+                reportBatchOutcome(CompressionBatchTracker.Status.FAILED, imageUri, state)
+                return UriOutcome.Finished(Result.failure())
             }
-            snapshotDisplayName = preGateSnapshot?.displayName
+            state.snapshotDisplayName = preGateSnapshot?.displayName
             val exists = preGateSnapshot?.exists == true
 
             // Если URI помечен как недоступный, проверяем его повторно перед выходом
@@ -135,8 +294,8 @@ class ImageCompressionWorker @AssistedInject constructor(
                 if (exists && !UriUtil.isPendingEffective(appContext, preGateSnapshot!!)) {
                     uriProcessingTracker.removeUnavailable(imageUri)
                 } else {
-                    reportBatchOutcome(CompressionBatchTracker.Status.FAILED)
-                    return@withContext Result.failure()
+                    reportBatchOutcome(CompressionBatchTracker.Status.FAILED, imageUri, state)
+                    return UriOutcome.Finished(Result.failure())
                 }
             }
 
@@ -144,15 +303,15 @@ class ImageCompressionWorker @AssistedInject constructor(
             if (!exists) {
                 LogUtil.warning(imageUri, "Ранняя проверка", "Файл не существует")
                 uriProcessingTracker.markUriUnavailable(imageUri)
-                reportBatchOutcome(CompressionBatchTracker.Status.FAILED)
-                return@withContext Result.failure()
+                reportBatchOutcome(CompressionBatchTracker.Status.FAILED, imageUri, state)
+                return UriOutcome.Finished(Result.failure())
             }
 
             // Дешёвую проверку pending выполняем до gate, чтобы один пишущийся
             // файл не удерживал тяжёлую фазу соседних URI.
             if (UriUtil.isPendingEffective(appContext, preGateSnapshot!!)) {
                 LogUtil.skipImage(imageUri, "Файл находится в процессе записи, планирую retry")
-                return@withContext retryOrFinish(imageUri, "pending before execution gate", null)
+                return UriOutcome.Retry("pending before execution gate", null)
             }
 
             // Один permit на тяжёлую фазу. Не меняем глобальный executor WorkManager.
@@ -163,7 +322,7 @@ class ImageCompressionWorker @AssistedInject constructor(
             // и изменения EXIF между discovery и фактическим запуском.
             // Свежий снимок и одно чтение EXIF: маркер идёт в проверку, теги — в сжатие.
             val gatedSnapshot = MediaItemSnapshot.query(appContext, imageUri)
-            gatedSnapshot?.displayName?.let { snapshotDisplayName = it }
+            gatedSnapshot?.displayName?.let { state.snapshotDisplayName = it }
             val sourceExif = ExifUtil.readSourceExif(appContext, imageUri, gatedSnapshot)
             val gatedProcessingCheck = imageProcessingChecker.isProcessingRequired(
                 imageUri,
@@ -184,9 +343,9 @@ class ImageCompressionWorker @AssistedInject constructor(
                     writeDatesForSmallFile(imageUri, gatedSnapshot, sourceExif?.data)
                 }
                 updateForegroundForMode("🖼️ ${appContext.getString(R.string.notification_skipping_compressed)}")
-                reportBatchOutcome(CompressionBatchTracker.Status.SKIPPED)
-                markRecentlyProcessed = true
-                return@withContext Result.success()
+                reportBatchOutcome(CompressionBatchTracker.Status.SKIPPED, imageUri, state)
+                state.markRecentlyProcessed = true
+                return UriOutcome.Finished(Result.success())
             }
 
             // Для batch-обработки используем тихий режим для предотвращения спама уведомлений
@@ -201,31 +360,21 @@ class ImageCompressionWorker @AssistedInject constructor(
             // Тяжёлая фаза закончена: уведомления и статистика не должны держать permit соседних URI
             executionGate.release()
             isExecutionGateOwner = false
-            return@withContext handleOutcome(outcome)
+            return handleOutcome(outcome, imageUri, state)
         } catch (e: TimeoutCancellationException) {
-            LogUtil.warning(globalImageUri, "Сжатие", "Превышен лимит времени, планирую retry")
-            return@withContext retryOrFinish(globalImageUri, "timeout", e)
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            // Отмена корутины (WorkManager отменил задачу / таймаут / shutdown).
-            // Пробрасываем, чтобы структурированная конкуренция корректно завершила корутину.
-            // WorkManager интерпретирует это как отмену, а не как failure.
-            // Батч отчитывается сразу, иначе ждёт таймаут 120 с.
-            LogUtil.processDebug("Сжатие отменено (CancellationException) для $globalImageUri")
-            reportBatchOutcome(CompressionBatchTracker.Status.FAILED)
-            throw e
+            LogUtil.warning(imageUri, "Сжатие", "Превышен лимит времени, планирую retry")
+            return UriOutcome.Retry("timeout", e)
         } catch (e: OutOfMemoryError) {
             // Голый OOM — не Exception, мимо catch ниже он бы не дошёл до отчёта батча
-            LogUtil.error(globalImageUri, "Сжатие", "OutOfMemoryError", e)
-            return@withContext retryOrFinish(globalImageUri, "OutOfMemoryError", e, MAX_OOM_ATTEMPTS)
+            LogUtil.error(imageUri, "Сжатие", "OutOfMemoryError", e)
+            return UriOutcome.Retry("OutOfMemoryError", e, MAX_OOM_ATTEMPTS)
         } catch (e: Exception) {
-            LogUtil.error(null, "Сжатие", "Ошибка при сжатии изображения", e)
+            LogUtil.error(imageUri, "Сжатие", "Ошибка при сжатии изображения", e)
 
             // OOM может быть следствием давления на heap от других компонентов
             // процесса (Coil, UI): одна повторная попытка, а не весь transient-бюджет.
             if (e is CompressionException.OutOfMemory) {
-                return@withContext retryOrFinish(
-                    globalImageUri, "OutOfMemory: ${e.message}", e, MAX_OOM_ATTEMPTS
-                )
+                return UriOutcome.Retry("OutOfMemory: ${e.message}", e, MAX_OOM_ATTEMPTS)
             }
 
             // Все transient-ветки используют единый bounded retry.
@@ -237,46 +386,69 @@ class ImageCompressionWorker @AssistedInject constructor(
                 e is SecurityException ||
                 (e is IllegalStateException && e.message?.contains("foreground", ignoreCase = true) == true)
             if (isTransient) {
-                return@withContext retryOrFinish(
-                    globalImageUri,
-                    "${e.javaClass.simpleName}: ${e.message}",
-                    e
-                )
+                return UriOutcome.Retry("${e.javaClass.simpleName}: ${e.message}", e)
             }
 
-            reportBatchOutcome(CompressionBatchTracker.Status.FAILED)
+            reportBatchOutcome(CompressionBatchTracker.Status.FAILED, imageUri, state)
             updateForegroundAfterReport("❌ ${appContext.getString(R.string.notification_compression_failed)}")
-            return@withContext Result.failure()
+            return UriOutcome.Finished(Result.failure())
         } finally {
             if (isExecutionGateOwner) executionGate.release()
-            if (isLockOwner && globalImageUri != null) {
+            if (isLockOwner) {
                 // Снятие lock не должно прерываться отменой: иначе URI до stale-порога (30 мин) игнорируется
                 withContext(NonCancellable) {
-                    uriProcessingTracker.removeProcessingUriSafe(globalImageUri)
+                    uriProcessingTracker.removeProcessingUriSafe(imageUri)
                 }
-                if (markRecentlyProcessed) {
-                    uriProcessingTracker.addRecentlyProcessedUri(globalImageUri)
+                if (state.markRecentlyProcessed) {
+                    uriProcessingTracker.addRecentlyProcessedUri(imageUri)
                 }
             }
         }
     }
 
-    private fun retryOrFinish(
-        uri: Uri?,
-        reason: String,
-        error: Throwable?,
-        maxAttempts: Int = MAX_TRANSIENT_ATTEMPTS
-    ): Result {
-        val attempt = runAttemptCount + 1
-        if (shouldRetry(runAttemptCount, maxAttempts)) {
-            LogUtil.warning(uri, "Сжатие", "Transient attempt $attempt/$maxAttempts: $reason")
-            if (error != null) LogUtil.error(uri, "Сжатие", "Transient detail", error)
-            return Result.retry()
+    /**
+     * Переводит результат сжатия в итог попытки, foreground-статус и уведомления.
+     */
+    private suspend fun handleOutcome(outcome: CompressImageUseCase.Outcome, imageUri: Uri, state: UriRunState): UriOutcome {
+        when (outcome) {
+            is CompressImageUseCase.Outcome.Compressed -> {
+                outcome.dailyStats?.let { NotificationUtil.updateBackgroundServiceNotification(appContext, it) }
+                sendCompressionStatusNotification(
+                    imageUri, state,
+                    outcome.fileName, outcome.originalSize, outcome.compressedSize, outcome.sizeReduction, false
+                )
+                updateForegroundAfterReport("✅ ${appContext.getString(R.string.notification_compression_completed)}")
+            }
+            is CompressImageUseCase.Outcome.CompressedOriginalKept -> {
+                outcome.dailyStats?.let { NotificationUtil.updateBackgroundServiceNotification(appContext, it) }
+                NotificationUtil.showErrorNotification(
+                    context = appContext,
+                    title = "Ошибка удаления оригинала",
+                    message = "Сжатый файл сохранён, но не удалось удалить оригинал. Возможен дубликат."
+                )
+                reportBatchOutcome(CompressionBatchTracker.Status.COMPRESSED, imageUri, state)
+                updateForegroundAfterReport("⚠️ Ошибка удаления оригинала")
+            }
+            is CompressImageUseCase.Outcome.SkippedInefficient -> {
+                updateForegroundAfterReport("📉 ${appContext.getString(R.string.notification_skipping_inefficient)}")
+                sendCompressionStatusNotification(
+                    imageUri, state,
+                    outcome.fileName, outcome.originalSize, outcome.estimatedCompressedSize, outcome.estimatedReduction, true
+                )
+            }
+            CompressImageUseCase.Outcome.SkippedInvalidSize -> {
+                reportBatchOutcome(CompressionBatchTracker.Status.SKIPPED, imageUri, state)
+                updateForegroundAfterReport("📏 ${appContext.getString(R.string.notification_skipping_invalid_size)}")
+            }
+            is CompressImageUseCase.Outcome.Failed -> {
+                reportBatchOutcome(CompressionBatchTracker.Status.FAILED, imageUri, state)
+                outcome.saveFailure?.let { notifySaveFailure(it) }
+                updateForegroundAfterReport("❌ ${appContext.getString(R.string.notification_compression_failed)}")
+                return UriOutcome.Finished(Result.failure())
+            }
         }
-        LogUtil.warning(uri, "Сжатие", "Transient retry исчерпан ($attempt): $reason")
-        if (error != null) LogUtil.error(uri, "Сжатие", "Transient detail", error)
-        reportBatchOutcome(CompressionBatchTracker.Status.FAILED)
-        return Result.failure()
+        state.markRecentlyProcessed = true
+        return UriOutcome.Finished(Result.success())
     }
 
     /**
@@ -284,11 +456,10 @@ class ImageCompressionWorker @AssistedInject constructor(
      * (пропуск/ошибка): без этого батч не набирает expectedCount и UI не получает итог.
      * Не вызывается при retry — отчитается следующая попытка.
      */
-    private fun reportBatchOutcome(status: CompressionBatchTracker.Status) {
-        if (batchId.isNullOrEmpty() || batchOutcomeReported) return
-        batchOutcomeReported = true
-        val uri = inputData.getString(Constants.WORK_INPUT_IMAGE_URI)?.let(Uri::parse)
-        val fileName = snapshotDisplayName ?: uri?.let {
+    private fun reportBatchOutcome(status: CompressionBatchTracker.Status, uri: Uri?, state: UriRunState) {
+        if (state.batchId.isNullOrEmpty() || state.batchOutcomeReported) return
+        state.batchOutcomeReported = true
+        val fileName = state.snapshotDisplayName ?: uri?.let {
             try {
                 UriUtil.getFileNameFromUri(appContext, it)
             } catch (_: Exception) {
@@ -296,7 +467,7 @@ class ImageCompressionWorker @AssistedInject constructor(
             } ?: it.lastPathSegment
         } ?: "unknown"
         compressionBatchTracker.addResult(
-            batchId = batchId,
+            batchId = state.batchId,
             fileName = fileName,
             originalSize = 0L,
             compressedSize = 0L,
@@ -320,14 +491,11 @@ class ImageCompressionWorker @AssistedInject constructor(
     /**
      * Обновляет foreground-уведомление в зависимости от режима обработки.
      *
-     * Foreground и заметное уведомление с [singleModeText] — только для ручных работ;
-     * автоматические идут без setForeground.
+     * Foreground и заметное уведомление с [singleModeText] — только для одиночных ручных работ;
+     * автоматические и ручной батч идут без setForeground (см. [shouldShowForeground]).
      */
     private suspend fun updateForegroundForMode(singleModeText: String) {
-        // AUTO-работы короткие и идут при живом FGS мониторинга: десятки параллельных
-        // setForeground гоняют SystemForegroundService в stop/start и роняют процесс
-        // (ForegroundServiceDidNotStartInTimeException).
-        if (workOrigin == "MANUAL") {
+        if (shouldShowForeground(workOrigin, batchId)) {
             setForeground(createForegroundInfo(singleModeText))
         }
     }
@@ -377,100 +545,56 @@ class ImageCompressionWorker @AssistedInject constructor(
     }
 
     /**
-     * Переводит результат сжатия в Result WorkManager, foreground-статус и уведомления.
-     */
-    private suspend fun handleOutcome(outcome: CompressImageUseCase.Outcome): Result {
-        when (outcome) {
-            is CompressImageUseCase.Outcome.Compressed -> {
-                outcome.dailyStats?.let { NotificationUtil.updateBackgroundServiceNotification(appContext, it) }
-                sendCompressionStatusNotification(
-                    outcome.fileName, outcome.originalSize, outcome.compressedSize, outcome.sizeReduction, false
-                )
-                updateForegroundAfterReport("✅ ${appContext.getString(R.string.notification_compression_completed)}")
-            }
-            is CompressImageUseCase.Outcome.CompressedOriginalKept -> {
-                outcome.dailyStats?.let { NotificationUtil.updateBackgroundServiceNotification(appContext, it) }
-                NotificationUtil.showErrorNotification(
-                    context = appContext,
-                    title = "Ошибка удаления оригинала",
-                    message = "Сжатый файл сохранён, но не удалось удалить оригинал. Возможен дубликат."
-                )
-                reportBatchOutcome(CompressionBatchTracker.Status.COMPRESSED)
-                updateForegroundAfterReport("⚠️ Ошибка удаления оригинала")
-            }
-            is CompressImageUseCase.Outcome.SkippedInefficient -> {
-                updateForegroundAfterReport("📉 ${appContext.getString(R.string.notification_skipping_inefficient)}")
-                sendCompressionStatusNotification(
-                    outcome.fileName, outcome.originalSize, outcome.estimatedCompressedSize, outcome.estimatedReduction, true
-                )
-            }
-            CompressImageUseCase.Outcome.SkippedInvalidSize -> {
-                reportBatchOutcome(CompressionBatchTracker.Status.SKIPPED)
-                updateForegroundAfterReport("📏 ${appContext.getString(R.string.notification_skipping_invalid_size)}")
-            }
-            is CompressImageUseCase.Outcome.Failed -> {
-                reportBatchOutcome(CompressionBatchTracker.Status.FAILED)
-                outcome.saveFailure?.let { notifySaveFailure(it) }
-                updateForegroundAfterReport("❌ ${appContext.getString(R.string.notification_compression_failed)}")
-                return Result.failure()
-            }
-        }
-        markRecentlyProcessed = true
-        return Result.success()
-    }
-
-    /**
      * Показывает уведомление о завершении или пропуске сжатия с информацией о результате
      */
     private fun sendCompressionStatusNotification(
-        fileName: String, 
-        originalSize: Long, 
-        compressedSize: Long, 
+        uri: Uri,
+        state: UriRunState,
+        fileName: String,
+        originalSize: Long,
+        compressedSize: Long,
         sizeReduction: Float,
         skipped: Boolean,
         skipReason: String? = null
     ) {
         try {
-            val uriString = inputData.getString(Constants.WORK_INPUT_IMAGE_URI)
-            if (uriString != null) {
-                // Если есть batch ID, добавляем результат в батч-трекер вместо показа индивидуального Toast
-                if (!batchId.isNullOrEmpty()) {
-                    if (!batchOutcomeReported) {
-                        batchOutcomeReported = true
-                        compressionBatchTracker.addResult(
-                            batchId = batchId,
-                            fileName = fileName,
-                            originalSize = originalSize,
-                            compressedSize = compressedSize,
-                            sizeReduction = sizeReduction,
-                            skipped = skipped,
-                            skipReason = skipReason
-                        )
-                    }
-                } else {
-                    // Задачи без batch ID (автосжатие): индивидуальный результат
-                    compressionEvents.emit(
-                        CompressionEvents.Event.Result(
-                            uri = Uri.parse(uriString),
-                            fileName = fileName,
-                            originalSize = originalSize,
-                            compressedSize = compressedSize,
-                            sizeReduction = sizeReduction,
-                            skipped = skipped
-                        )
+            // Если есть batch ID, добавляем результат в батч-трекер вместо показа индивидуального Toast
+            if (!state.batchId.isNullOrEmpty()) {
+                if (!state.batchOutcomeReported) {
+                    state.batchOutcomeReported = true
+                    compressionBatchTracker.addResult(
+                        batchId = state.batchId,
+                        fileName = fileName,
+                        originalSize = originalSize,
+                        compressedSize = compressedSize,
+                        sizeReduction = sizeReduction,
+                        skipped = skipped,
+                        skipReason = skipReason
                     )
-                    NotificationUtil.showCompressionResultNotification(
-                        context = appContext,
+                }
+            } else {
+                // Задачи без batch ID (автосжатие): индивидуальный результат
+                compressionEvents.emit(
+                    CompressionEvents.Event.Result(
+                        uri = uri,
                         fileName = fileName,
                         originalSize = originalSize,
                         compressedSize = compressedSize,
                         sizeReduction = sizeReduction,
                         skipped = skipped
                     )
-                }
-                
-                // Для задач с batch ID уведомления будут показаны через CompressionBatchTracker
+                )
+                NotificationUtil.showCompressionResultNotification(
+                    context = appContext,
+                    fileName = fileName,
+                    originalSize = originalSize,
+                    compressedSize = compressedSize,
+                    sizeReduction = sizeReduction,
+                    skipped = skipped
+                )
             }
+
+            // Для задач с batch ID уведомления будут показаны через CompressionBatchTracker
         } catch (e: Exception) {
             LogUtil.error(Uri.EMPTY, "Отправка уведомления", "Критическая ошибка при отправке уведомления: ${e.message}", e)
             // Fallback: показываем error notification

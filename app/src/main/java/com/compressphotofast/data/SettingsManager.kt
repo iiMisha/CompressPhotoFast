@@ -63,7 +63,20 @@ class SettingsManager @Inject constructor(
             .putBoolean(Constants.PREF_BATTERY_EXEMPTION_REQUESTED, requested)
             .apply()
     }
-    
+
+    /**
+     * Одноразовая миграция: старая очередь per-URI работ ручного батча была отменена
+     * при переходе на одну работу на батч.
+     */
+    fun isLegacyBatchQueuePurged(): Boolean =
+        sharedPreferences.getBoolean(Constants.PREF_LEGACY_BATCH_QUEUE_PURGED, false)
+
+    fun setLegacyBatchQueuePurged(purged: Boolean) {
+        sharedPreferences.edit()
+            .putBoolean(Constants.PREF_LEGACY_BATCH_QUEUE_PURGED, purged)
+            .apply()
+    }
+
     /**
      * Получение текущего уровня сжатия
      */

@@ -23,6 +23,7 @@ class ImageProcessingUtilWorkRequestTest {
         val scheduler = CompressionWorkScheduler(
             org.robolectric.RuntimeEnvironment.getApplication(),
             mockk(relaxed = true),
+            mockk(relaxed = true),
             mockk(relaxed = true)
         )
         val data = scheduler.buildInputData(uri, 70, false, null, CompressionOrigin.AUTO, 1L)
@@ -39,6 +40,7 @@ class ImageProcessingUtilWorkRequestTest {
     fun `manual work has no initial delay`() {
         val scheduler = CompressionWorkScheduler(
             org.robolectric.RuntimeEnvironment.getApplication(),
+            mockk(relaxed = true),
             mockk(relaxed = true),
             mockk(relaxed = true)
         )
@@ -77,6 +79,7 @@ class ImageProcessingUtilWorkRequestTest {
         val scheduler = CompressionWorkScheduler(
             org.robolectric.RuntimeEnvironment.getApplication(),
             mockk(relaxed = true),
+            mockk(relaxed = true),
             mockk(relaxed = true)
         )
         val data = scheduler.buildInputData(
@@ -94,6 +97,7 @@ class ImageProcessingUtilWorkRequestTest {
     fun `max resolution defaults to original when not specified`() {
         val scheduler = CompressionWorkScheduler(
             org.robolectric.RuntimeEnvironment.getApplication(),
+            mockk(relaxed = true),
             mockk(relaxed = true),
             mockk(relaxed = true)
         )

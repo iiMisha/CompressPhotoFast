@@ -11,8 +11,6 @@ import androidx.lifecycle.viewModelScope
 import com.compressphotofast.service.MonitoringController
 import com.compressphotofast.util.Constants
 import com.compressphotofast.domain.ImageProcessingChecker
-import com.compressphotofast.domain.CompressionEnqueueResult
-import com.compressphotofast.domain.CompressionOrigin
 import com.compressphotofast.domain.CompressionWorkScheduler
 import com.compressphotofast.BuildConfig
 import com.compressphotofast.data.FileOperationsUtil
@@ -160,28 +158,14 @@ class MainViewModel @Inject constructor(
 
     /**
      * Ставит URI в очередь одним ручным батчем; пустой батч сразу финализируется.
+     * Постановка пакетная (один снимок очереди на весь батч) — тысячи файлов ставятся
+     * за секунды, обрыв процесса не теряет хвост очереди.
      * @return число URI, принятых в durable очередь
      */
     private suspend fun enqueueManualBatch(uris: List<Uri>): Int {
         val batchId = compressionBatchTracker.createIntentBatch(uris.size)
         LogUtil.processInfo("Запущена пакетная обработка ${uris.size} изображений (batch=$batchId)")
-        var enqueued = 0
-        for (uri in uris) {
-            try {
-                val result = compressionWorkScheduler.enqueue(
-                    uri, forceProcess = true, batchId = batchId, origin = CompressionOrigin.MANUAL
-                )
-                if (result == CompressionEnqueueResult.DURABLY_ACCEPTED) {
-                    enqueued++
-                } else if (result == CompressionEnqueueResult.ALREADY_RUNNING) {
-                    LogUtil.processDebug("URI $uri уже обрабатывается, не ждём его в батче $batchId")
-                } else {
-                    LogUtil.processDebug("URI $uri пропущен: $result")
-                }
-            } catch (e: Exception) {
-                LogUtil.error(uri, "Ручное сжатие", "Ошибка запуска обработки", e)
-            }
-        }
+        val enqueued = compressionWorkScheduler.enqueueBatch(uris, batchId)
         // Не принятые в очередь URI результата не пришлют; при 0 батч финализируется сразу
         compressionBatchTracker.setExpectedCount(batchId, enqueued)
         return enqueued

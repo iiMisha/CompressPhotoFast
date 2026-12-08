@@ -61,4 +61,12 @@ class ImageCompressionWorkerTest : BaseUnitTest() {
                 .contains(ImageProcessingChecker.ProcessingSkipReason.ALREADY_SMALL)
         )
     }
+
+    @Test
+    fun `foreground только у одиночной ручной работы - батч и авто без setForeground`() {
+        assertFalse("ручной батч без setForeground", ImageCompressionWorker.shouldShowForeground("MANUAL", "batch_1"))
+        assertFalse("авто без setForeground", ImageCompressionWorker.shouldShowForeground("AUTO", null))
+        assertFalse("авто с батчем без setForeground", ImageCompressionWorker.shouldShowForeground("AUTO", "batch_1"))
+        assertTrue("одиночная ручная — с setForeground", ImageCompressionWorker.shouldShowForeground("MANUAL", null))
+    }
 }

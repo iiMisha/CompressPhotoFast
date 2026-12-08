@@ -19,6 +19,7 @@ object Constants {
     const val PREF_LAST_HISTORY_SCAN_TIMESTAMP = "last_history_scan_timestamp"
     const val PREF_PENDING_BACKUPS = "pending_backups"
     const val PREF_BATTERY_EXEMPTION_REQUESTED = "battery_exemption_requested"
+    const val PREF_LEGACY_BATCH_QUEUE_PURGED = "legacy_batch_queue_purged"
 
     // Локальная суточная статистика сжатия (не является пользовательской настройкой)
     const val DAILY_COMPRESSION_STATS_PREF_FILE = "daily_compression_stats"
@@ -46,6 +47,10 @@ object Constants {
     const val WORK_ENQUEUED_AT = "work_enqueued_at"
     const val WORK_UNIQUE_DIGEST = "work_unique_digest"
     const val WORK_MAX_RESOLUTION = "max_resolution"
+    const val WORK_BATCH_FILE = "batch_file"
+
+    /** Общий тег всех финальных работ сжатия — один запрос очереди вместо запроса на URI. */
+    const val WORK_TAG_COMPRESSION = "image_compression_v2"
     
     // Уведомления
     const val NOTIFICATION_ID_COMPRESSION = 1
@@ -73,7 +78,7 @@ object Constants {
     // и content-trigger Job (будит и мёртвый процесс), это лишь страховка.
     const val RECONCILIATION_INTERVAL_MINUTES = 60L
     const val RECENT_SCAN_WINDOW_SECONDS = 15 * 60L // 15 минут в секундах (увеличено с 5 для обработки копируемых файлов)
-    const val HISTORY_SCAN_WINDOW_DAYS = 2
+    const val HISTORY_SCAN_WINDOW_DAYS = 7
     const val HISTORY_SCAN_WINDOW_SECONDS = HISTORY_SCAN_WINDOW_DAYS * 24 * 60 * 60L
     const val HISTORY_SCAN_WINDOW_MILLIS = HISTORY_SCAN_WINDOW_DAYS * 24 * 60 * 60 * 1000L
     // HISTORY-скан при холодном старте (в т.ч. от WorkManager/JobScheduler после LMK) —

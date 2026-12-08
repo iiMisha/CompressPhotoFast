@@ -41,7 +41,10 @@ class CompressionWorkSchedulerDedupTest {
         val workManager = mockk<WorkManager>(relaxed = true)
         val pending = mockk<WorkInfo> { every { state } returns WorkInfo.State.ENQUEUED }
         every { workManager.getWorkInfosForUniqueWorkFlow(any()) } returns flowOf(listOf(pending))
-        val scheduler = CompressionWorkScheduler(context, workManager, SettingsManager.getInstance(context))
+        val scheduler = CompressionWorkScheduler(
+            context, workManager, SettingsManager.getInstance(context),
+            mockk(relaxed = true)
+        )
 
         val result = scheduler.enqueue(uri)
 
@@ -54,7 +57,10 @@ class CompressionWorkSchedulerDedupTest {
     @Test
     fun `первый auto enqueue ставит работу URI`() = runBlocking {
         val workManager = WorkManager.getInstance(context)
-        val scheduler = CompressionWorkScheduler(context, workManager, SettingsManager.getInstance(context))
+        val scheduler = CompressionWorkScheduler(
+            context, workManager, SettingsManager.getInstance(context),
+            mockk(relaxed = true)
+        )
 
         val result = scheduler.enqueue(uri)
 

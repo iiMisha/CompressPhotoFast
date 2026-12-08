@@ -8,7 +8,6 @@ import com.compressphotofast.data.SettingsManager
 import com.compressphotofast.data.UriProcessingTracker
 import com.compressphotofast.data.UriUtil
 import com.compressphotofast.domain.CompressionBatchTracker
-import com.compressphotofast.domain.CompressionEnqueueResult
 import com.compressphotofast.domain.CompressionEvents
 import com.compressphotofast.domain.CompressionWorkScheduler
 import com.compressphotofast.domain.ImageProcessingChecker
@@ -56,7 +55,7 @@ class MainViewModelTest : BaseUnitTest() {
     override fun setUp() {
         super.setUp()
         mockkObject(UriUtil, FileOperationsUtil)
-        coEvery { scheduler.enqueue(any(), any(), any(), any(), any()) } returns CompressionEnqueueResult.DURABLY_ACCEPTED
+        coEvery { scheduler.enqueueBatch(any(), any()) } answers { firstArg<List<Uri>>().size }
     }
 
     @After
@@ -66,7 +65,7 @@ class MainViewModelTest : BaseUnitTest() {
     }
 
     @Test
-    fun `ручной батч проверяет существование каждого URI один раз`() = runTest {
+    fun `ручной батч проверяет существование каждого URI один раз и ставится пакетно`() = runTest {
         val uris = (1..3).map { Uri.parse("content://media/external/images/media/$it") }
         coEvery { UriUtil.isUriExistsSuspend(any(), any()) } returns true
         every { UriUtil.getMimeType(any(), any()) } returns "image/jpeg"
@@ -74,6 +73,8 @@ class MainViewModelTest : BaseUnitTest() {
         val accepted = viewModel().compressSharedImages(uris)
 
         assertEquals(3, accepted)
+        coVerify(exactly = 1) { scheduler.enqueueBatch(uris, any()) }
+        coVerify(exactly = 1) { batchTracker.setExpectedCount(any(), 3) }
         uris.forEach { coVerify(exactly = 1) { UriUtil.isUriExistsSuspend(any(), it) } }
     }
 
