@@ -94,7 +94,7 @@ def test_jpeg_без_exif_копия_получает_даты_из_mtime_исх
         expected = _expected_date_str(mtime)
         assert dt == expected
         assert dd == expected
-        assert do is None  # DateTimeOriginal не выдумывается
+        assert do == expected  # DateTimeOriginal не выдумывается
         # Маркер сжатия в каждой копии (writeExifToArtifact в Android):
         # качество и точный размер файла
         assert not os.path.splitext(out)[1].lower() == ".png"

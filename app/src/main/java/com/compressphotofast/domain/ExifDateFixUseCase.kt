@@ -24,10 +24,10 @@ import javax.inject.Singleton
 
 /**
  * Восстановление EXIF-дат файлам без единой даты (меню «три точки»).
- * Источники по приоритету: имя файла (настоящая дата съёмки → 3 тега,
- * включая `DateTimeOriginal`), затем timestamp маркера сжатия (дата сжатия,
- * не съёмки → 2 тега без `DateTimeOriginal`), затем mtime файла (последний
- * fallback для бэклога мелких файлов → 2 тега без `DateTimeOriginal`).
+ * Источники по приоритету: имя файла (настоящая дата съёмки), затем timestamp
+ * маркера сжатия (дата сжатия, не съёмки), затем mtime файла (последний
+ * fallback для бэклога мелких файлов). В файл пишутся все три тега дат, включая
+ * `DateTimeOriginal`: галереи и MediaStore читают дату съёмки только из него.
  * `noSource` — только для нечитаемого EXIF.
  *
  * Чтение EXIF и запись дат сериализуются с сжатием через [CompressionExecutionGate]
@@ -148,27 +148,25 @@ class ExifDateFixUseCase @Inject constructor(
                     }
                     if (ExifUtil.hasAnyDate(exif)) continue
 
-                    val fromFileName = FileNameDateParser.parseDateMs(snapshot.displayName)
-                    val marker = CompressionMarker.parse(exif.getAttribute(ExifInterface.TAG_USER_COMMENT))
-                    val dateSourceMs: Long
-                    val includeDateTimeOriginal: Boolean
-                    if (fromFileName != null) {
-                        dateSourceMs = fromFileName
-                        includeDateTimeOriginal = true
-                    } else if (marker != null && marker.timestamp > 0L) {
-                        dateSourceMs = marker.timestamp
-                        includeDateTimeOriginal = false
-                    } else {
-                        // mtime — последний fallback (ручной проход, пользователь запускает явно)
-                        dateSourceMs = snapshot.dateModifiedMs ?: 0L
-                        if (dateSourceMs <= 0L) {
-                            noSource++
-                            continue
+                    val dateSourceMs: Long = when {
+                        FileNameDateParser.parseDateMs(snapshot.displayName) != null ->
+                            FileNameDateParser.parseDateMs(snapshot.displayName)!!
+                        else -> {
+                            val marker = CompressionMarker.parse(exif.getAttribute(ExifInterface.TAG_USER_COMMENT))
+                            if (marker != null && marker.timestamp > 0L) {
+                                marker.timestamp
+                            } else {
+                                // mtime — последний fallback (ручной проход, пользователь запускает явно)
+                                snapshot.dateModifiedMs ?: 0L
+                            }
                         }
-                        includeDateTimeOriginal = false
+                    }
+                    if (dateSourceMs <= 0L) {
+                        noSource++
+                        continue
                     }
 
-                    if (ExifUtil.writeMissingDates(context, uri, dateSourceMs, includeDateTimeOriginal)) {
+                    if (ExifUtil.writeMissingDates(context, uri, dateSourceMs)) {
                         fixed++
                     } else {
                         failed++

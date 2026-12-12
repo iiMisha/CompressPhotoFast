@@ -316,11 +316,12 @@ class ImageCompressor:
             source_is_heic = ExifHandler.is_heic_file(file_path)
             # Источник дат для файла без дат: по исходному пути и его mtime
             # (имя файла → маркер → папка → mtime) — до любой записи
-            date_ms, _, include_original = ExifHandler.missing_date_source(
+            date_ms, _, _ = ExifHandler.missing_date_source(
                 os.path.basename(file_path), file_path,
                 int(source_mtime * 1000) if source_mtime is not None else None,
             )
-            date_source = (date_ms, include_original)
+            # файл без дат получает все три тега, включая DateTimeOriginal
+            date_source = (date_ms, True)
 
             # EXIF и метаданные контейнера исходника читаются до любой записи.
             # Нечитаемая структура — отказ: файл не трогаем.
@@ -433,7 +434,6 @@ class ImageCompressor:
                 ok = ExifHandler.add_compression_marker(
                     file_path, 99, original_size=original_size,
                     date_source_ms=date_source[0],
-                    include_datetime_original=date_source[1],
                 )
                 if not ok:
                     return CompressionResult(

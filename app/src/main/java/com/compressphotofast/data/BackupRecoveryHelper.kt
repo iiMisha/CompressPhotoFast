@@ -63,6 +63,14 @@ object BackupRecoveryHelper {
             val handled = when {
                 uri != null && UriUtil.isUriExistsSuspend(context, uri) &&
                     BackupRegistry.rollback(context, uri, primary) -> {
+                    // restore ставит mtime «сейчас»: возвращаем дату съёмки из
+                    // восстановленного EXIF, без неё — прежний mtime файла
+                    val mtimeBefore = try {
+                        UriUtil.getFileLastModified(context, uri)
+                    } catch (e: Exception) {
+                        0L
+                    }
+                    ExifUtil.restoreCaptureTime(context, uri, mtimeBefore)
                     LogUtil.processInfo("BackupRecovery: ✅ файл восстановлен из backup: $uri")
                     UriUtil.invalidateUriExistsCache(uri)
                     recovered++
@@ -113,6 +121,9 @@ object BackupRecoveryHelper {
                 return false
             }
             MediaStoreUtil.clearIsPendingFlag(context, target)
+            // Дата съёмки из EXIF backup'а — не время восстановления
+            val backupMtime = backupFile.lastModified()
+            ExifUtil.restoreCaptureTime(context, target, backupMtime)
             true
         } catch (e: Exception) {
             LogUtil.error(target, "BackupRecovery", "Не удалось сохранить backup в галерею", e)

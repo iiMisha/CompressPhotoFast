@@ -91,4 +91,33 @@ object MediaStoreDateUtil {
         )
         return@withContext false
     }
+
+    /**
+     * Пишет дату съёмки в `datetaken` (`DATE_TAKEN`) записи MediaStore.
+     *
+     * Сканер MediaProvider восстанавливает `datetaken` сам только из `DateTimeOriginal`
+     * и только при согласовании с mtime файла; иначе запись остаётся без даты, и
+     * галереи (Samsung — «Последнее») показывают файл по времени изменения.
+     * Поэтому дата пишется явно, после скана — сканер её перезаписывает.
+     *
+     * Провал не фатален: mtime файла уже стоит на дате съёмки.
+     *
+     * @return true, если запись обновлена
+     */
+    fun setDateTaken(context: Context, uri: Uri, timestampMillis: Long): Boolean {
+        if (timestampMillis <= 0L) return false
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DATE_TAKEN, timestampMillis)
+            }
+            val updated = context.contentResolver.update(uri, values, null, null)
+            if (updated <= 0) {
+                LogUtil.processWarning("datetaken не записан для $uri")
+            }
+            updated > 0
+        } catch (e: Exception) {
+            LogUtil.warning(uri, "datetaken", "Не записан: ${e.message}")
+            false
+        }
+    }
 }

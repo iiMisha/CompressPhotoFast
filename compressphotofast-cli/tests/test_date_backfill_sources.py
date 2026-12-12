@@ -57,8 +57,7 @@ def test_folder_date_beats_mtime(tmp_path):
 
     assert result.success, result.message
     assert _dates(src) == (None, None, None), "оригинал в режиме копий не меняется"
-    # дата папки не даёт DateTimeOriginal — реальное время съёмки неизвестно
-    assert _dates(result.saved_path) == (b"2014:01:01 00:00:00", None, b"2014:01:01 00:00:00")
+    assert _dates(result.saved_path) == (b"2014:01:01 00:00:00",) * 3
 
 
 def test_mtime_is_last_resort(tmp_path):
@@ -69,7 +68,7 @@ def test_mtime_is_last_resort(tmp_path):
 
     assert result.success, result.message
     expected = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(1_600_000_000)).encode()
-    assert _dates(result.saved_path) == (expected, None, expected)
+    assert _dates(result.saved_path) == (expected,) * 3
 
 
 def test_skip_marker_and_small_file_use_same_sources(tmp_path):
@@ -87,7 +86,7 @@ def test_skip_marker_and_small_file_use_same_sources(tmp_path):
     no_dates = _save(folder / "DSC01234.jpg", quality=20)
     os.utime(no_dates, (1_800_000_000, 1_800_000_000))
     assert ExifHandler.add_compression_marker(no_dates, 99) is True
-    assert _dates(no_dates) == (b"2016:01:01 00:00:00", None, b"2016:01:01 00:00:00")
+    assert _dates(no_dates) == (b"2016:01:01 00:00:00",) * 3
 
 
 def test_existing_dates_never_touched(tmp_path):
@@ -110,7 +109,7 @@ def test_missing_date_source_priority(tmp_path):
 
     # mtime — последний резерв; без него даты нет
     assert ExifHandler.missing_date_source("x.jpg", path, mtime_ms) == (
-        mtime_ms, "mtime", False
+        mtime_ms, "mtime", True
     )
     assert ExifHandler.missing_date_source("x.jpg", path, None) == (None, "", False)
 
@@ -120,7 +119,7 @@ def test_missing_date_source_priority(tmp_path):
     in_year = _save(year_folder / "x.jpg")
     folder_ms = int(time.mktime((2014, 1, 1, 0, 0, 0, 0, 1, -1)) * 1000)
     assert ExifHandler.missing_date_source("x.jpg", in_year, mtime_ms) == (
-        folder_ms, "folder", False
+        folder_ms, "folder", True
     )
     expected = int(time.mktime((2020, 1, 1, 0, 0, 0, 0, 1, -1)) * 1000)
     assert ExifHandler.missing_date_source("IMG_20200101_000000.jpg", in_year, mtime_ms) == (
@@ -142,4 +141,4 @@ def test_replace_mode_uses_source_dates(name, tmp_path):
     if name.startswith("IMG_"):
         assert (dt, do, dd) == (b"2020:01:01 00:00:00",) * 3
     else:
-        assert (dt, do, dd) == (b"2014:01:01 00:00:00", None, b"2014:01:01 00:00:00")
+        assert (dt, do, dd) == (b"2014:01:01 00:00:00",) * 3

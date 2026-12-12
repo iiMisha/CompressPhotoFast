@@ -610,9 +610,7 @@ object ExifUtil {
 
         try {
             // Дата модификации файла: источник дат для EXIF при их отсутствии
-            // и восстановление исходной date_modified вне replace-режима
-            // (см. applyExifFromMemory)
-            val isReplaceMode = FileOperationsUtil.isSaveModeReplace(context)
+            // и запасной mtime после записи
             val fileLastModified = UriUtil.getFileLastModified(context, uri)
 
             val sizeBefore = getActualFileSizeOnDisk(context, uri)
@@ -641,9 +639,9 @@ object ExifUtil {
                 writeMarkerWithSize(context, uri, quality, markerTimestamp, sizeAfter, originalFileSize)
             }
 
-            if (!isReplaceMode && fileLastModified > 0) {
-                MediaStoreDateUtil.restoreModifiedDate(context, uri, fileLastModified)
-            }
+            // saveAttributes() ставит mtime = «сейчас»: без возврата даты съёмки файл
+            // уходит в «сегодня» в галереях, а MediaStore теряет datetaken
+            restoreCaptureTime(context, uri, fileLastModified)
             LogUtil.processInfo("✅ Маркер пропуска записан: $marker")
             return@withContext true
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -985,7 +983,7 @@ object ExifUtil {
 
     /**
      * Записывает маркер пропуска на месте; при полном отсутствии дат в EXIF
-     * попутно добавляет `DateTime`/`DateTimeDigitized` из даты модификации файла
+     * попутно добавляет три тега дат из даты модификации файла
      * (та же подстановка, что и в сжатую копию при успешном сжатии).
      * Все изменения — одна запись `saveAttributes()`. Вызывать только внутри
      * [guardedExifWrite]. [dateSourceMs] должен быть захвачен до записи —
@@ -1014,17 +1012,26 @@ object ExifUtil {
     }
 
     /**
-     * Теги дат для подстановки в файл без дат: `DateTime`/`DateTimeDigitized`
-     * из [dateSourceMs] (дата модификации файла), формат EXIF `yyyy:MM:dd HH:mm:ss`.
-     * `DateTimeOriginal` не выдумывается — реальной даты съёмки у приложения нет.
+     * Теги дат для подстановки в файл без дат: `DateTime`/`DateTimeDigitized`/
+     * `DateTimeOriginal` из [dateSourceMs] (дата модификации файла), формат EXIF
+     * `yyyy:MM:dd HH:mm:ss`.
+     *
+     * `DateTimeOriginal` ставится и для даты из mtime: галереи и MediaStore
+     * (`datetaken`) читают дату съёмки из него, двух остальных тегов им мало.
      * @return map тегов или null, если в EXIF есть любая дата (ничего не подставлять)
      */
     internal fun missingDateTags(exif: ExifInterface, dateSourceMs: Long): Map<String, String>? {
         if (dateSourceMs <= 0L || checkDateAvailability(exif)) return null
+        return fullDateTags(dateSourceMs)
+    }
+
+    /** Все три тега дат с одним значением [dateSourceMs]. */
+    private fun fullDateTags(dateSourceMs: Long): Map<String, String> {
         val formattedDate = formatDateForExif(dateSourceMs)
         return mapOf(
             ExifInterface.TAG_DATETIME_DIGITIZED to formattedDate,
-            ExifInterface.TAG_DATETIME to formattedDate
+            ExifInterface.TAG_DATETIME to formattedDate,
+            ExifInterface.TAG_DATETIME_ORIGINAL to formattedDate
         )
     }
 
@@ -1045,17 +1052,16 @@ object ExifUtil {
 
     /**
      * Гарантия дат в карте EXIF-данных для сжатой копии: если ни одной даты нет
-     * и [dateSourceMs] > 0, дополняет карту `DateTime` + `DateTimeDigitized`
+     * и [dateSourceMs] > 0, дополняет карту всеми тремя тегами дат
      * из [dateSourceMs] (тот же критерий, что [checkDateAvailability];
-     * `DateTimeOriginal` не выдумывается). Чистая функция — возвращает новую карту.
+     * `DateTimeOriginal` нужен галереям и MediaStore для даты съёмки).
+     * Чистая функция — возвращает новую карту.
      */
     fun ensureMinimumDateTags(exifData: Map<String, Any>, dateSourceMs: Long): Map<String, Any> {
         if (dateSourceMs <= 0L || hasAnyDateTag(exifData)) return exifData
-        val formattedDate = formatDateForExif(dateSourceMs)
-        return buildMap(exifData.size + 2) {
+        return buildMap(exifData.size + 3) {
             putAll(exifData)
-            put(ExifInterface.TAG_DATETIME, formattedDate)
-            put(ExifInterface.TAG_DATETIME_DIGITIZED, formattedDate)
+            putAll(fullDateTags(dateSourceMs))
         }
     }
 
@@ -1074,8 +1080,7 @@ object ExifUtil {
     internal suspend fun writeDatesInPlace(
         context: Context,
         uri: Uri,
-        dateSourceMs: Long,
-        includeDateTimeOriginal: Boolean
+        dateSourceMs: Long
     ): Long? {
         val pfd = context.contentResolver.openFileDescriptor(uri, "rw")
             ?: throw IOException("Не удалось открыть дескриптор для записи дат")
@@ -1086,42 +1091,38 @@ object ExifUtil {
                 return null
             }
             val fileLastModified = UriUtil.getFileLastModified(context, uri)
-            val formattedDate = formatDateForExif(dateSourceMs)
-            exif.setAttribute(ExifInterface.TAG_DATETIME, formattedDate)
-            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, formattedDate)
-            if (includeDateTimeOriginal) {
-                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, formattedDate)
-            }
+            fullDateTags(dateSourceMs).forEach { (tag, value) -> exif.setAttribute(tag, value) }
             exif.saveAttributes()
-            LogUtil.processInfo("Дописаны отсутствующие EXIF-даты: $formattedDate (original=$includeDateTimeOriginal) для $uri")
+            val formattedDate = formatDateForExif(dateSourceMs)
+            LogUtil.processInfo("Дописаны отсутствующие EXIF-даты: $formattedDate для $uri")
             return fileLastModified
         }
     }
 
     /**
      * Дописывает отсутствующие EXIF-даты в файл под защитой durable backup
-     * ([guardedExifWrite]): `DateTime` + `DateTimeDigitized`, плюс
-     * `DateTimeOriginal` при [includeDateTimeOriginal] (дата из имени файла —
-     * настоящая дата съёмки; дата из маркера — дата сжатия, оригинал не выдумывается).
+     * ([guardedExifWrite]): все три тега (`DateTime`, `DateTimeDigitized`,
+     * `DateTimeOriginal`) — из любого источника (имя файла, маркер, mtime): файл
+     * без единой даты получает лучшую известную дату сразу как дату съёмки.
      *
      * Наличие дат перепроверяется на свежем `rw`-дескрипторе (под gate сжатия),
      * не по снимку фазы скана: если даты уже появились — запись не выполняется.
      * После успеха mtime файла всегда восстанавливается (пиксели не менялись,
-     * миниатюры обновлять не нужно) и инвалидируются оба EXIF-кэша URI.
+     * миниатюры обновлять не нужно), в MediaStore пишется `datetaken` = записанной
+     * дате и инвалидируются оба EXIF-кэша URI.
      *
      * @return true, если даты записаны или уже присутствуют
      */
     suspend fun writeMissingDates(
         context: Context,
         uri: Uri,
-        dateSourceMs: Long,
-        includeDateTimeOriginal: Boolean
+        dateSourceMs: Long
     ): Boolean = withContext(Dispatchers.IO) {
         if (dateSourceMs <= 0L) return@withContext false
         try {
             var fileLastModified = 0L
             val written = guardedExifWrite(context, uri) {
-                writeDatesInPlace(context, uri, dateSourceMs, includeDateTimeOriginal)?.let {
+                writeDatesInPlace(context, uri, dateSourceMs)?.let {
                     fileLastModified = it
                 }
             }
@@ -1129,6 +1130,7 @@ object ExifUtil {
 
             if (fileLastModified > 0) {
                 MediaStoreDateUtil.restoreModifiedDate(context, uri, fileLastModified)
+                MediaStoreDateUtil.setDateTaken(context, uri, dateSourceMs)
             }
             OptimizedCacheUtil.invalidateExifData(uri)
             evictExifDataCache(uri)
@@ -1150,6 +1152,9 @@ object ExifUtil {
      * - [write] бросил исключение → откат (только если файл действительно изменён),
      *   исключение пробрасывается.
      *
+     * После успешного отката файлу возвращается прежний mtime — `saveAttributes()`
+     * и restore ставят «сейчас», и файл уходил в «сегодня» в галереях.
+     *
      * ИНВАРИАНТ БЕЗОПАСНОСТИ: backup освобождается только при успехе или успешном
      * откате; иначе остаётся в реестре для [BackupRecoveryHelper].
      */
@@ -1159,6 +1164,11 @@ object ExifUtil {
             LogUtil.warning(uri, "EXIF backup", "Backup не создан — запись EXIF отменена для защиты файла от повреждения")
             return false
         }
+        val mtimeBefore = try {
+            UriUtil.getFileLastModified(context, uri)
+        } catch (e: Exception) {
+            0L
+        }
         var keepBackup = false
         try {
             write()
@@ -1167,15 +1177,71 @@ object ExifUtil {
             }
             LogUtil.error(uri, "EXIF верификация", "Файл повреждён после записи EXIF, откатываем из backup")
             keepBackup = !rollbackExifWrite(context, uri, backupFile)
+            if (!keepBackup) restoreMtimeQuietly(context, uri, mtimeBefore)
             return false
         } catch (e: Throwable) {
             LogUtil.error(uri, "EXIF save", "Запись EXIF упала, откатываем файл из backup: ${e.message}")
             keepBackup = !rollbackExifWrite(context, uri, backupFile)
+            if (!keepBackup) restoreMtimeQuietly(context, uri, mtimeBefore)
             throw e
         } finally {
             if (!keepBackup) {
                 BackupRegistry.releaseBackup(context, backupFile)
             }
+        }
+    }
+
+    private suspend fun restoreMtimeQuietly(context: Context, uri: Uri, mtimeMs: Long) {
+        if (mtimeMs <= 0L) return
+        try {
+            MediaStoreDateUtil.restoreModifiedDate(context, uri, mtimeMs)
+        } catch (e: Exception) {
+            LogUtil.warning(uri, "EXIF restore", "Не восстановлен mtime после отката: ${e.message}")
+        }
+    }
+
+    /**
+     * Возвращает файлу время [fallbackMtimeMs], если в EXIF нет даты съёмки, иначе
+     * дату съёмки (`DateTimeOriginal`; при расхождении с mtime меньше суток — mtime,
+     * см. [MediaTimestampUtil]) — и пишет ту же дату в `datetaken` MediaStore.
+     * Вызывается после записи в файл: `saveAttributes()` и restore ставят mtime «сейчас».
+     */
+    internal suspend fun restoreCaptureTime(context: Context, uri: Uri, fallbackMtimeMs: Long) {
+        val targetMs = MediaTimestampUtil.targetLastModifiedMs(readCaptureDateTags(context, uri), fallbackMtimeMs)
+            ?: fallbackMtimeMs
+        if (targetMs <= 0L) return
+        try {
+            MediaStoreDateUtil.restoreModifiedDate(context, uri, targetMs)
+            MediaStoreDateUtil.setDateTaken(context, uri, targetMs)
+        } catch (e: Exception) {
+            LogUtil.warning(uri, "EXIF restore", "Не восстановлено время файла: ${e.message}")
+        }
+    }
+
+    /**
+     * Теги даты съёмки файла по свежему дескриптору (мимо EXIF-кэшей URI) —
+     * аргумент [MediaTimestampUtil.targetLastModifiedMs].
+     * @return карта (пустая, если `DateTimeOriginal` нет) или null, если файл не читается
+     */
+    internal fun readCaptureDateTags(context: Context, uri: Uri): Map<String, Any>? = try {
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { captureDateTags(ExifInterface(it.fileDescriptor)) }
+    } catch (e: Exception) {
+        LogUtil.warning(uri, "EXIF", "Дата съёмки не прочитана: ${e.message}")
+        null
+    }
+
+    /** То же для локального файла (backup, artifact). */
+    internal fun fileCaptureDateTags(file: File): Map<String, Any>? = try {
+        captureDateTags(ExifInterface(file))
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun captureDateTags(exif: ExifInterface): Map<String, Any> {
+        val taken = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL) ?: return emptyMap()
+        return buildMap {
+            put(ExifInterface.TAG_DATETIME_ORIGINAL, taken)
+            exif.getAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL)?.let { put(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, it) }
         }
     }
 

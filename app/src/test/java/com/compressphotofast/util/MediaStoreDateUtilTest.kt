@@ -155,4 +155,36 @@ class MediaStoreDateUtilTest : BaseUnitTest() {
         assertTrue("DATE_ADDED should be set", values.containsKey(MediaStore.Images.Media.DATE_ADDED))
         assertTrue("DATE_MODIFIED should be set", values.containsKey(MediaStore.Images.Media.DATE_MODIFIED))
     }
+
+    /**
+     * setDateTaken пишет дату съёмки в DATE_TAKEN записи MediaStore
+     */
+    @Test
+    fun `setDateTaken writes DATE_TAKEN to the MediaStore row`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val resolver = context.contentResolver
+        val file = java.io.File.createTempFile("cpf_taken", ".jpg")
+        file.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "taken.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.DATA, file.absolutePath)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
+        val taken = 1_679_251_275_000L
+
+        assertTrue(MediaStoreDateUtil.setDateTaken(context, uri, taken))
+
+        resolver.query(uri, arrayOf(MediaStore.Images.Media.DATE_TAKEN), null, null, null)!!.use {
+            assertTrue(it.moveToFirst())
+            assertEquals(taken, it.getLong(0))
+        }
+        file.delete()
+    }
+
+    @Test
+    fun `setDateTaken with non-positive time does nothing`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertFalse(MediaStoreDateUtil.setDateTaken(context, android.net.Uri.parse("content://media/1"), 0L))
+    }
 }

@@ -12,6 +12,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -58,6 +61,8 @@ object MediaStoreUtil {
      * Максимальное количество хранимых мьютексов (для ограничения памяти)
      */
     private const val MAX_SAVE_LOCKS = 200
+    /** Ожидание ответа MediaScanner после перезаписи на месте. */
+    private const val SCAN_TIMEOUT_MS = 5_000L
 
     /**
      * Получает или создаёт Mutex для данного ключа.
@@ -524,6 +529,7 @@ object MediaStoreUtil {
 
             // Файл верифицирован — снимаем IS_PENDING, делая его видимым
             clearIsPendingFlag(context, uri)
+            MediaStoreDateUtil.setDateTaken(context, uri, request.targetLastModifiedMs ?: 0L)
             UriUtil.invalidateUriExistsCache(uri)
             return SaveResult.Saved(uri, written)
         } catch (e: Exception) {
@@ -580,6 +586,8 @@ object MediaStoreUtil {
             // Принудительно синхронизируем запись MediaStore (размер, DATE_MODIFIED),
             // чтобы галереи инвалидировали кэш миниатюр.
             refreshMediaStoreEntry(context, uri, request.mimeType)
+            // после скана: сканер переписывает datetaken
+            MediaStoreDateUtil.setDateTaken(context, uri, request.targetLastModifiedMs ?: 0L)
             UriUtil.invalidateUriExistsCache(uri)
             success = true
         } catch (e: Exception) {
@@ -610,7 +618,6 @@ object MediaStoreUtil {
 
     /** mtime оригинала до перезаписи — возвращается файлу после отката (0 — неизвестен). */
     private suspend fun originalLastModifiedMs(context: Context, request: SaveRequest): Long {
-        if (request.targetLastModifiedMs == null) return 0L
         return try {
             UriUtil.getFileLastModified(context, request.originalUri)
         } catch (e: Exception) {
@@ -692,18 +699,30 @@ object MediaStoreUtil {
      * DATE_MODIFIED переписывает из mtime файла (дата съёмки), что заставляет
      * галереи перегенерировать миниатюры и исключает показ миниатюр, снятых
      * из частично записанного файла.
+     *
+     * Дожидается завершения скана (не дольше [SCAN_TIMEOUT_MS]): сканер
+     * переписывает `datetaken`, поэтому запись `DATE_TAKEN` после него не должна
+     * его обогнать.
      */
     private suspend fun refreshMediaStoreEntry(context: Context, uri: Uri, mimeType: String) =
         withContext(Dispatchers.IO) {
             try {
                 val filePath = UriUtil.getFilePathFromUri(context, uri)
                 if (filePath != null) {
-                    android.media.MediaScannerConnection.scanFile(
-                        context,
-                        arrayOf(filePath),
-                        arrayOf(mimeType),
-                        null
-                    )
+                    val scanned = withTimeoutOrNull(SCAN_TIMEOUT_MS) {
+                        suspendCancellableCoroutine { continuation ->
+                            MediaScannerConnection.scanFile(
+                                context,
+                                arrayOf(filePath),
+                                arrayOf(mimeType)
+                            ) { _, _ ->
+                                if (continuation.isActive) continuation.resume(Unit)
+                            }
+                        }
+                    }
+                    if (scanned == null) {
+                        LogUtil.warning(uri, "Replace", "MediaScanner не ответил за $SCAN_TIMEOUT_MS мс")
+                    }
                     LogUtil.processInfo("[Replace] MediaScannerConnection.scanFile выполнен для $uri")
                 } else {
                     LogUtil.warning(uri, "Replace", "Не удалось получить путь для scan после перезаписи")

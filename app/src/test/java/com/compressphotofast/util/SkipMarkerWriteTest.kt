@@ -10,6 +10,7 @@ import com.compressphotofast.data.CompressionMarker
 import com.compressphotofast.data.ExifUtil
 import com.compressphotofast.data.FileOperationsUtil
 import com.compressphotofast.data.ImageIntegrityUtil
+import com.compressphotofast.data.MediaStoreDateUtil
 import com.compressphotofast.data.UriUtil
 import io.mockk.coEvery
 import io.mockk.every
@@ -33,7 +34,8 @@ import java.io.File
 
 /**
  * Маркер пропуска в исходном файле: одна запись под backup без переписывания тегов
- * (кроме подстановки DateTime/DateTimeDigitized при полном отсутствии дат),
+ * (кроме подстановки трёх тегов дат при полном отсутствии дат), после записи —
+ * mtime и datetaken на дате съёмки,
  * корректирующая — только при дрейфе сверх допуска, провал — откат без маркера.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -62,7 +64,7 @@ class SkipMarkerWriteTest : BaseUnitTest() {
         targetUri = Uri.fromFile(target)
 
         mockkObject(UriUtil, FileOperationsUtil, ImageIntegrityUtil, BackupRegistry, FileIoUtil)
-        mockkObject(ExifUtil)
+        mockkObject(ExifUtil, MediaStoreDateUtil)
         // ExifInterface по FileDescriptor недоступен на JVM — пишем по пути
         // (эмуляция прод-семантики: маркер + даты при их отсутствии)
         every { ExifUtil.writeMarkerAndMissingDatesInPlace(any(), any(), any(), any()) } answers {
@@ -178,7 +180,7 @@ class SkipMarkerWriteTest : BaseUnitTest() {
     }
 
     @Test
-    fun `при отсутствии дат добавляются DateTime и DateTimeDigitized из mtime`() = runTest {
+    fun `при отсутствии дат добавляются три тега из mtime, mtime и datetaken возвращены`() = runTest {
         stripDates()
         val knownMtime = 1_700_000_000_000L
         target.setLastModified(knownMtime)
@@ -190,8 +192,10 @@ class SkipMarkerWriteTest : BaseUnitTest() {
         val exif = ExifInterface(target.absolutePath)
         assertEquals(expected, exif.getAttribute(ExifInterface.TAG_DATETIME))
         assertEquals(expected, exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED))
-        assertNull(exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
+        assertEquals(expected, exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
         assertNotNull(readMarker())
+        coVerify(exactly = 1) { MediaStoreDateUtil.restoreModifiedDate(context, targetUri, knownMtime) }
+        verify(exactly = 1) { MediaStoreDateUtil.setDateTaken(context, targetUri, knownMtime) }
     }
 
     @Test
@@ -213,12 +217,13 @@ class SkipMarkerWriteTest : BaseUnitTest() {
     }
 
     @Test
-    fun `missingDateTags - нет дат возвращает пару тегов, есть дата или нулевое время - null`() {
+    fun `missingDateTags - нет дат возвращает три тега, есть дата или нулевое время - null`() {
         stripDates()
         val tags = ExifUtil.missingDateTags(ExifInterface(target.absolutePath), 1_700_000_000_000L)
         assertNotNull(tags)
-        assertEquals(2, tags!!.size)
+        assertEquals(3, tags!!.size)
         assertEquals(tags[ExifInterface.TAG_DATETIME], tags[ExifInterface.TAG_DATETIME_DIGITIZED])
+        assertEquals(tags[ExifInterface.TAG_DATETIME], tags[ExifInterface.TAG_DATETIME_ORIGINAL])
 
         ExifInterface(target.absolutePath).apply {
             setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, "2020:01:02 03:04:05")
@@ -226,5 +231,35 @@ class SkipMarkerWriteTest : BaseUnitTest() {
         }
         assertNull(ExifUtil.missingDateTags(ExifInterface(target.absolutePath), 1_700_000_000_000L))
         assertNull(ExifUtil.missingDateTags(ExifInterface(target.absolutePath), 0L))
+    }
+
+    @Test
+    fun `после маркера mtime = дата съёмки из DateTimeOriginal, а не время записи`() = runTest {
+        val originalDate = "2020:01:02 03:04:05"
+        ExifInterface(target.absolutePath).apply {
+            setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, originalDate)
+            saveAttributes()
+        }
+        coEvery { UriUtil.getFileLastModified(any(), any()) } returns 1_700_000_000_000L
+        every { ExifUtil.readCaptureDateTags(any(), any()) } returns
+            mapOf(ExifInterface.TAG_DATETIME_ORIGINAL to originalDate)
+        val expected = java.time.Instant.parse("2020-01-02T00:04:05Z").toEpochMilli()
+
+        assertTrue(ExifUtil.writeSkipMarker(context, targetUri, 99, null))
+
+        coVerify(exactly = 1) { MediaStoreDateUtil.restoreModifiedDate(context, targetUri, expected) }
+        verify(exactly = 1) { MediaStoreDateUtil.setDateTaken(context, targetUri, expected) }
+    }
+
+    @Test
+    fun `без DateTimeOriginal после маркера возвращается прежний mtime`() = runTest {
+        val knownMtime = 1_700_000_000_000L
+        coEvery { UriUtil.getFileLastModified(any(), any()) } returns knownMtime
+        every { ExifUtil.readCaptureDateTags(any(), any()) } returns emptyMap()
+
+        assertTrue(ExifUtil.writeSkipMarker(context, targetUri, 99, null))
+
+        coVerify(exactly = 1) { MediaStoreDateUtil.restoreModifiedDate(context, targetUri, knownMtime) }
+        verify(exactly = 1) { MediaStoreDateUtil.setDateTaken(context, targetUri, knownMtime) }
     }
 }

@@ -501,11 +501,12 @@ class ImageCompressionWorker @AssistedInject constructor(
     }
 
     /**
-     * Дописывает `DateTime` + `DateTimeDigitized` из mtime в мелкий файл (ALREADY_SMALL)
+     * Дописывает три тега дат из mtime в мелкий файл (ALREADY_SMALL)
      * без дат, не-HEIC. Best-effort: любой сбой только логируется — исход работы
      * (SKIPPED/success) не меняется, retry-пути для мелких файлов нет. Воркер уже под
      * gate и URI-lock; [ExifUtil.writeMissingDates] перепроверяет даты на свежем
-     * дескрипторе, восстанавливает mtime и инвалидирует кэши — хук идемпотентен.
+     * дескрипторе, восстанавливает mtime, пишет datetaken и инвалидирует кэши —
+     * хук идемпотентен.
      */
     private suspend fun writeDatesForSmallFile(
         uri: Uri,
@@ -517,9 +518,7 @@ class ImageCompressionWorker @AssistedInject constructor(
             if (isHeic || ExifUtil.hasAnyDateTag(sourceExifData)) return
             val dateSourceMs = snapshot?.dateModifiedMs?.takeIf { it > 0L }
                 ?: UriUtil.getFileLastModified(appContext, uri)
-            val written = ExifUtil.writeMissingDates(
-                appContext, uri, dateSourceMs, includeDateTimeOriginal = false
-            )
+            val written = ExifUtil.writeMissingDates(appContext, uri, dateSourceMs)
             if (written) {
                 LogUtil.processInfo("Дописаны даты в мелкий файл без сжатия: $uri")
             }

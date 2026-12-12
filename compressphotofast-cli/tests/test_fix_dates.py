@@ -118,12 +118,12 @@ def test_маркер_приоритетнее_mtime():
         exif_dict = piexif.load(path)
         assert exif_dict["0th"][piexif.ImageIFD.DateTime].decode() == _expected_date_str(marker_ts)
         assert exif_dict["Exif"][piexif.ExifIFD.DateTimeDigitized].decode() == _expected_date_str(marker_ts)
-        assert piexif.ExifIFD.DateTimeOriginal not in exif_dict["Exif"]
+        assert exif_dict["Exif"][piexif.ExifIFD.DateTimeOriginal].decode() == _expected_date_str(marker_ts)
     finally:
         _cleanup(tmpdir)
 
 
-def test_mtime_fallback_даёт_два_тега():
+def test_mtime_fallback_даёт_три_тега():
     tmpdir, path = _make_jpeg_without_dates("photo.jpg")
     try:
         mtime = _set_mtime(path, 1700000000)
@@ -137,7 +137,7 @@ def test_mtime_fallback_даёт_два_тега():
         exif_dict = piexif.load(path)
         assert exif_dict["0th"][piexif.ImageIFD.DateTime].decode() == expected
         assert exif_dict["Exif"][piexif.ExifIFD.DateTimeDigitized].decode() == expected
-        assert piexif.ExifIFD.DateTimeOriginal not in exif_dict["Exif"]
+        assert exif_dict["Exif"][piexif.ExifIFD.DateTimeOriginal].decode() == expected
         assert os.path.getmtime(path) == mtime
     finally:
         _cleanup(tmpdir)
@@ -233,11 +233,11 @@ def test_write_missing_dates_напрямую():
     try:
         mtime = _set_mtime(path, 1700000000)
         date_ms = int(mtime * 1000)
-        assert ExifHandler.write_missing_dates(path, date_ms, True) is True
+        assert ExifHandler.write_missing_dates(path, date_ms) is True
         # Повтор — no-op
-        assert ExifHandler.write_missing_dates(path, date_ms, True) is True
+        assert ExifHandler.write_missing_dates(path, date_ms) is True
         # HEIC — False
-        assert ExifHandler.write_missing_dates(path + ".heic", date_ms, False) is False
+        assert ExifHandler.write_missing_dates(path + ".heic", date_ms) is False
     finally:
         _cleanup(tmpdir)
 
@@ -261,7 +261,7 @@ def test_расширение_siemens_имя_даёт_три_тега():
         _cleanup(tmpdir)
 
 
-def test_расширение_папка_приоритетнее_mtime_два_тега():
+def test_расширение_папка_приоритетнее_mtime_три_тега():
     tmpdir = tempfile.mkdtemp()
     dated = os.path.join(tmpdir, "2009_06_28")
     os.makedirs(dated)
@@ -279,8 +279,8 @@ def test_расширение_папка_приоритетнее_mtime_два_�
         exif_dict = piexif.load(path)
         assert exif_dict["0th"][piexif.ImageIFD.DateTime].decode() == "2009:06:28 00:00:00"
         assert exif_dict["Exif"][piexif.ExifIFD.DateTimeDigitized].decode() == "2009:06:28 00:00:00"
-        # папка — точность «дата», DateTimeOriginal не выдумывается
-        assert piexif.ExifIFD.DateTimeOriginal not in exif_dict["Exif"]
+        # папка — точность «дата»
+        assert exif_dict["Exif"][piexif.ExifIFD.DateTimeOriginal].decode() == "2009:06:28 00:00:00"
         assert os.path.getmtime(path) == mtime
     finally:
         _cleanup(tmpdir)

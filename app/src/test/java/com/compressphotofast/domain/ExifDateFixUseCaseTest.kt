@@ -72,13 +72,7 @@ class ExifDateFixUseCaseTest {
         coEvery { ExifUtil.getExifInterface(context, uri1) } returns exif
         coEvery { ExifUtil.getExifInterface(context, uri2) } returns exif
         coEvery { ExifUtil.hasAnyDate(any()) } returns false
-        coEvery {
-            ExifUtil.writeMissingDates(context, uri1, any(), includeDateTimeOriginal = true)
-        } returns true
-        // uri2: mtime-fallback (запись в тестах не выполняется реально)
-        coEvery {
-            ExifUtil.writeMissingDates(context, uri2, any(), includeDateTimeOriginal = false)
-        } returns true
+        coEvery { ExifUtil.writeMissingDates(context, uri1, any()) } returns true
     }
 
     @After
@@ -109,39 +103,30 @@ class ExifDateFixUseCaseTest {
         assertEquals(0, outcome.failed)
         // HEIC: ни чтения EXIF, ни записи
         coVerify(exactly = 0) { ExifUtil.getExifInterface(context, uri3) }
-        // uri2: даты из mtime файла (dateModifiedSec), без DateTimeOriginal
+        // uri2: даты из mtime файла (dateModifiedSec)
         coVerify(exactly = 1) {
-            ExifUtil.writeMissingDates(context, uri2, 1_700_000_000_000L, includeDateTimeOriginal = false)
+            ExifUtil.writeMissingDates(context, uri2, 1_700_000_000_000L)
         }
     }
 
     @Test
     fun `mtime-fallback - третий источник после имени и маркера`() = runTest {
-        coEvery {
-            ExifUtil.writeMissingDates(context, uri2, 1_700_000_000_000L, includeDateTimeOriginal = false)
-        } returns true
-
         val useCase = ExifDateFixUseCase(CompressionExecutionGate())
         val outcome = useCase.fixAll(context)
 
         assertEquals(2, outcome.fixed)
         assertEquals(0, outcome.noSource)
-        // Имя файла приоритетнее: uri1 получил 3 тега из имени
-        coVerify(exactly = 1) {
-            ExifUtil.writeMissingDates(context, uri1, any(), includeDateTimeOriginal = true)
-        }
+        // Имя файла приоритетнее: uri1 получил дату из имени
+        coVerify(exactly = 1) { ExifUtil.writeMissingDates(context, uri1, any()) }
     }
 
     @Test
-    fun `дата из маркера сжатия - запись без DateTimeOriginal`() = runTest {
+    fun `дата из маркера сжатия приоритетнее mtime`() = runTest {
         val marker = CompressionMarker.build(85, 1_700_000_123_456L, 500L, 4000L)
         val exif = mockk<ExifInterface> {
             every { getAttribute(ExifInterface.TAG_USER_COMMENT) } returns marker
         }
         coEvery { ExifUtil.getExifInterface(context, uri2) } returns exif
-        coEvery {
-            ExifUtil.writeMissingDates(context, uri2, 1_700_000_123_456L, includeDateTimeOriginal = false)
-        } returns true
 
         val useCase = ExifDateFixUseCase(CompressionExecutionGate())
         val outcome = useCase.fixAll(context)
@@ -150,7 +135,7 @@ class ExifDateFixUseCaseTest {
         assertEquals(0, outcome.noSource)
         // Маркер приоритетнее mtime
         coVerify(exactly = 1) {
-            ExifUtil.writeMissingDates(context, uri2, 1_700_000_123_456L, includeDateTimeOriginal = false)
+            ExifUtil.writeMissingDates(context, uri2, 1_700_000_123_456L)
         }
     }
 

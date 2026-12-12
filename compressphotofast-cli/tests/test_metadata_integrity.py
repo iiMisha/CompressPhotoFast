@@ -309,7 +309,7 @@ def test_marker_without_dates_adds_mtime_dates(tmp_path):
     expected = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(mtime))
     assert jm.tiff_ascii(tiff, "0th", jm.T_DATETIME) == expected
     assert jm.tiff_ascii(tiff, "Exif", jm.T_DATETIME_DIGITIZED) == expected
-    assert jm.tiff_ascii(tiff, "Exif", jm.T_DATETIME_ORIGINAL) is None
+    assert jm.tiff_ascii(tiff, "Exif", jm.T_DATETIME_ORIGINAL) == expected
     assert _metadata_segments(jm.read_bytes(src)) == _metadata_segments(before)
 
 
@@ -322,7 +322,7 @@ def test_write_missing_dates_keeps_jfif_thumb_and_is_idempotent(tmp_path):
     before = jm.read_bytes(src)
     mtime = _set_old_mtime(src, 1_300_000_000)
 
-    assert ExifHandler.write_missing_dates(src, 1_300_000_000_000, True) is True
+    assert ExifHandler.write_missing_dates(src, 1_300_000_000_000) is True
 
     after = jm.read_bytes(src)
     assert _metadata_segments(after) == _metadata_segments(before)  # JFIF 300 dpi на месте
@@ -333,7 +333,7 @@ def test_write_missing_dates_keeps_jfif_thumb_and_is_idempotent(tmp_path):
     assert int(os.path.getmtime(src)) == mtime
 
     # повторная запись: даты уже есть — файл побайтово прежний
-    assert ExifHandler.write_missing_dates(src, 1_400_000_000_000, True) is True
+    assert ExifHandler.write_missing_dates(src, 1_400_000_000_000) is True
     assert jm.read_bytes(src) == after
 
 
@@ -364,7 +364,7 @@ def test_png_dates_in_place_keep_text_chunks(tmp_path):
     src = str(tmp_path / "nodates.png")
     before = _rich_png(src, with_exif=False)
 
-    assert ExifHandler.write_missing_dates(src, 1_500_000_000_000, False) is True
+    assert ExifHandler.write_missing_dates(src, 1_500_000_000_000) is True
 
     after = jm.read_bytes(src)
     assert _non_exif_chunks(after) == _non_exif_chunks(before)
@@ -412,7 +412,7 @@ def test_broken_exif_refuses_marker_but_compresses_verbatim(tmp_path, monkeypatc
     src_tiff = jm.find_exif_tiff(before)
 
     assert ExifHandler.add_compression_marker(src, 99) is False
-    assert ExifHandler.write_missing_dates(src, 1_500_000_000_000, False) is False
+    assert ExifHandler.write_missing_dates(src, 1_500_000_000_000) is False
     result = ImageCompressor.compress_image(src, Q, out)
     assert result.success is True
     assert "broken EXIF kept as is" in result.message

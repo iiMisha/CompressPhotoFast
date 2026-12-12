@@ -64,7 +64,7 @@ def test_маркер_без_дат_добавляет_даты_из_mtime():
         exif_dict = piexif.load(path)
         assert exif_dict["0th"][piexif.ImageIFD.DateTime].decode() == expected
         assert exif_dict["Exif"][piexif.ExifIFD.DateTimeDigitized].decode() == expected
-        assert piexif.ExifIFD.DateTimeOriginal not in exif_dict["Exif"]
+        assert exif_dict["Exif"][piexif.ExifIFD.DateTimeOriginal].decode() == expected
         assert _read_marker(path).startswith("CompressPhotoFast_Compressed:99:")
     finally:
         os.remove(path)

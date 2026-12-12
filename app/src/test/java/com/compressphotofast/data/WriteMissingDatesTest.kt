@@ -33,7 +33,7 @@ import org.robolectric.annotation.Config
 import java.io.File
 
 /**
- * Восстановление отсутствующих EXIF-дат: 3 тега из имени файла / 2 из маркера,
+ * Восстановление отсутствующих EXIF-дат: все три тега из любого источника,
  * при существующей дате запись не выполняется, mtime восстановлен, кэши
  * инвалидированы, запись под backup.
  */
@@ -59,13 +59,12 @@ class WriteMissingDatesTest : BaseUnitTest() {
         mockkObject(UriUtil, ImageIntegrityUtil, BackupRegistry, FileIoUtil)
         mockkObject(ExifUtil, OptimizedCacheUtil, MediaStoreDateUtil)
         // ExifInterface по FileDescriptor недоступен на JVM — пишем по пути
-        // (эмуляция прод-семантики: свежая перепроверка дат, 2–3 тега, mtime до записи)
+        // (эмуляция прод-семантики: свежая перепроверка дат, три тега, mtime до записи)
         coEvery {
-            ExifUtil.writeDatesInPlace(any(), any(), any(), any())
+            ExifUtil.writeDatesInPlace(any(), any(), any())
         } answers {
             val path = File(secondArg<Uri>().path!!).absolutePath
             val dateSourceMs = args[2] as Long
-            val includeOriginal = args[3] as Boolean
             val exif = ExifInterface(path)
             if (listOfNotNull(
                     exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
@@ -77,10 +76,10 @@ class WriteMissingDatesTest : BaseUnitTest() {
             }
             val mtime = target.lastModified()
             val formatted = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss").format(java.util.Date(dateSourceMs))
-            exif.setAttribute(ExifInterface.TAG_DATETIME, formatted)
-            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, formatted)
-            if (includeOriginal) {
-                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, formatted)
+            for (tag in listOf(
+                ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_DIGITIZED, ExifInterface.TAG_DATETIME_ORIGINAL
+            )) {
+                exif.setAttribute(tag, formatted)
             }
             exif.saveAttributes()
             mtime
@@ -110,13 +109,13 @@ class WriteMissingDatesTest : BaseUnitTest() {
     private fun readExif() = ExifInterface(target.absolutePath)
 
     @Test
-    fun `дата из имени файла пишет три тега, mtime восстановлен, кэши инвалидированы`() = runTest {
+    fun `дата из имени файла пишет три тега, mtime и datetaken восстановлены, кэши инвалидированы`() = runTest {
         val dateSourceMs = 1_700_000_123_456L
         val knownMtime = 1_600_000_000_000L
         target.setLastModified(knownMtime)
         val expected = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss").format(java.util.Date(dateSourceMs))
 
-        assertTrue(ExifUtil.writeMissingDates(context, targetUri, dateSourceMs, includeDateTimeOriginal = true))
+        assertTrue(ExifUtil.writeMissingDates(context, targetUri, dateSourceMs))
 
         val exif = readExif()
         assertEquals(expected, exif.getAttribute(ExifInterface.TAG_DATETIME))
@@ -126,20 +125,21 @@ class WriteMissingDatesTest : BaseUnitTest() {
         // mtime файла после saveAttributes меняется; prod-код восстанавливает его
         // через MediaStoreDateUtil (здесь mock) — проверяем вызов с захваченным mtime
         coVerify(exactly = 1) { MediaStoreDateUtil.restoreModifiedDate(context, targetUri, knownMtime) }
+        verify(exactly = 1) { MediaStoreDateUtil.setDateTaken(context, targetUri, dateSourceMs) }
         assertTrue(BackupRegistry.getPendingBackups(context).isEmpty())
     }
 
     @Test
-    fun `дата из маркера пишет только два тега без DateTimeOriginal`() = runTest {
+    fun `дата из маркера тоже пишет три тега, включая DateTimeOriginal`() = runTest {
         val markerTimestamp = 1_700_000_123_456L
         val expected = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss").format(java.util.Date(markerTimestamp))
 
-        assertTrue(ExifUtil.writeMissingDates(context, targetUri, markerTimestamp, includeDateTimeOriginal = false))
+        assertTrue(ExifUtil.writeMissingDates(context, targetUri, markerTimestamp))
 
         val exif = readExif()
         assertEquals(expected, exif.getAttribute(ExifInterface.TAG_DATETIME))
         assertEquals(expected, exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED))
-        assertNull(exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
+        assertEquals(expected, exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
     }
 
     @Test
@@ -150,29 +150,34 @@ class WriteMissingDatesTest : BaseUnitTest() {
         }
         val bytesBefore = target.readBytes()
 
-        assertTrue(ExifUtil.writeMissingDates(context, targetUri, 1_700_000_123_456L, true))
+        assertTrue(ExifUtil.writeMissingDates(context, targetUri, 1_700_000_123_456L))
 
         assertTrue(target.readBytes().contentEquals(bytesBefore))
         coVerify(exactly = 0) { MediaStoreDateUtil.restoreModifiedDate(any(), any(), any()) }
+        verify(exactly = 0) { MediaStoreDateUtil.setDateTaken(any(), any(), any()) }
         verify(exactly = 1) { OptimizedCacheUtil.invalidateExifData(targetUri) }
         verify(exactly = 1) { ExifUtil.evictExifDataCache(targetUri) }
     }
 
     @Test
-    fun `провал верификации откатывает файл и не восстанавливает mtime как успех`() = runTest {
+    fun `провал верификации откатывает файл и возвращает ему прежний mtime`() = runTest {
+        val knownMtime = 1_600_000_000_000L
+        target.setLastModified(knownMtime)
         coEvery { ImageIntegrityUtil.verifyImageIntegrity(any(), any()) } returns false
 
-        assertFalse(ExifUtil.writeMissingDates(context, targetUri, 1_700_000_123_456L, true))
+        assertFalse(ExifUtil.writeMissingDates(context, targetUri, 1_700_000_123_456L))
 
         val exif = readExif()
         assertNull(exif.getAttribute(ExifInterface.TAG_DATETIME))
-        coVerify(exactly = 0) { MediaStoreDateUtil.restoreModifiedDate(any(), any(), any()) }
+        // После отката файл получает mtime до записи, но не дату источника
+        coVerify(exactly = 1) { MediaStoreDateUtil.restoreModifiedDate(context, targetUri, knownMtime) }
+        verify(exactly = 0) { MediaStoreDateUtil.setDateTaken(any(), any(), any()) }
         verify(exactly = 0) { ExifUtil.evictExifDataCache(any()) }
     }
 
     @Test
     fun `нулевое время источника - отказ без записи`() = runTest {
-        assertFalse(ExifUtil.writeMissingDates(context, targetUri, 0L, true))
+        assertFalse(ExifUtil.writeMissingDates(context, targetUri, 0L))
         verify(exactly = 0) { BackupRegistry.createBackup(any(), any(), any()) }
     }
 
@@ -211,13 +216,13 @@ class WriteMissingDatesTest : BaseUnitTest() {
     }
 
     @Test
-    fun `ensureMinimumDateTags - пустая карта дополняется двумя тегами`() {
+    fun `ensureMinimumDateTags - пустая карта дополняется тремя тегами`() {
         val result = ExifUtil.ensureMinimumDateTags(emptyMap(), 1_700_000_123_456L)
         val expected = java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss")
             .format(java.util.Date(1_700_000_123_456L))
         assertEquals(expected, result[ExifInterface.TAG_DATETIME])
         assertEquals(expected, result[ExifInterface.TAG_DATETIME_DIGITIZED])
-        assertFalse(result.containsKey(ExifInterface.TAG_DATETIME_ORIGINAL))
+        assertEquals(expected, result[ExifInterface.TAG_DATETIME_ORIGINAL])
     }
 
     @Test

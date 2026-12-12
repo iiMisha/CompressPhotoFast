@@ -135,7 +135,7 @@ def process_single_file_date_fix(
 
         # Цепочка общая с дописыванием дат при сжатии
         # (ExifHandler.missing_date_source)
-        date_ms, source, include_original = ExifHandler.missing_date_source(
+        date_ms, source, _ = ExifHandler.missing_date_source(
             file_info.name, path, int(file_info.mtime * 1000) if file_info.mtime > 0 else None
         )
 
@@ -145,7 +145,7 @@ def process_single_file_date_fix(
         date_str = datetime.fromtimestamp(date_ms / 1000).strftime("%Y:%m:%d %H:%M:%S")
 
         if not dry_run:
-            ok = ExifHandler.write_missing_dates(path, date_ms, include_original)
+            ok = ExifHandler.write_missing_dates(path, date_ms)
             if not ok:
                 return (file_info, "failed", source, date_str, "write failed")
 
