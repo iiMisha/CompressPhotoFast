@@ -383,6 +383,8 @@ object MediaStoreUtil {
      * @param mimeType MIME тип для сохранения (по умолчанию "image/jpeg")
      * @param originalFileSize Исходный размер файла до сжатия (для поля origSize маркера)
      * @param pixelsTransformed ориентация уже применена к пикселям: в копию пишется Orientation=NORMAL
+     * @param targetLastModifiedMs дата съёмки: ставится mtime файла до его публикации,
+     *        чтобы MediaStore восстановил `datetaken` (null — mtime не меняется)
      * @return [SaveResult.Saved] с URI сохранённого файла или [SaveResult.Failed] с причиной
      */
     suspend fun saveCompressedImageFromFile(
@@ -395,7 +397,8 @@ object MediaStoreUtil {
         exifDataMemory: Map<String, Any>? = null,
         mimeType: String = "image/jpeg",
         originalFileSize: Long? = null,
-        pixelsTransformed: Boolean = false
+        pixelsTransformed: Boolean = false,
+        targetLastModifiedMs: Long? = null
     ): SaveResult = withContext(Dispatchers.IO) {
         // ЗАЩИТА ОТ КОНКУРЕНТНОЙ ЗАПИСИ: Mutex по целевому пути гарантирует,
         // что два потока не будут одновременно записывать в один и тот же файл.
@@ -409,7 +412,7 @@ object MediaStoreUtil {
         saveLock.withLock {
             saveCompressedImageFromFileInternal(
                 context, compressedFile, fileName, isReplaceMode, targetRelativePath, originalUri, quality,
-                exifDataMemory, mimeType, originalFileSize, pixelsTransformed
+                exifDataMemory, mimeType, originalFileSize, pixelsTransformed, targetLastModifiedMs
             )
         }
     }
@@ -429,7 +432,8 @@ object MediaStoreUtil {
         exifDataMemory: Map<String, Any>?,
         mimeType: String,
         originalFileSize: Long?,
-        pixelsTransformed: Boolean
+        pixelsTransformed: Boolean,
+        targetLastModifiedMs: Long?
     ): SaveResult = withContext(Dispatchers.IO) {
         try {
             // EXIF и маркер (с точным размером) пишутся в локальный artifact до публикации:
@@ -444,7 +448,7 @@ object MediaStoreUtil {
                 return@withContext SaveResult.Failed(SaveFailure.OTHER)
             }
             // Artifact на диске читается повторно, если replace-mode уходит в fallback-запись
-            val request = SaveRequest(compressedFile, originalUri, mimeType)
+            val request = SaveRequest(compressedFile, originalUri, mimeType, targetLastModifiedMs)
 
             // Используем новую версию с поддержкой режима обновления
             val (uri, isUpdateMode) =
@@ -494,7 +498,9 @@ object MediaStoreUtil {
     private class SaveRequest(
         val cacheFile: File,
         val originalUri: Uri,
-        val mimeType: String
+        val mimeType: String,
+        /** mtime, устанавливаемый файлу до публикации (null — не менять). */
+        val targetLastModifiedMs: Long? = null
     )
 
     /**
@@ -505,6 +511,7 @@ object MediaStoreUtil {
     private suspend fun saveToNewEntry(context: Context, uri: Uri, request: SaveRequest): SaveResult {
         try {
             val written = writeDurably(context, uri, request.cacheFile, "w")
+            applyLastModified(context, uri, request.targetLastModifiedMs)
             if (written != request.cacheFile.length()) {
                 throw IOException("Записано $written из ${request.cacheFile.length()} байт")
             }
@@ -552,6 +559,7 @@ object MediaStoreUtil {
     ): SaveResult {
         var success = false
         var rollbackFailed = false
+        val originalMtimeMs = originalLastModifiedMs(context, request)
         try {
             // Сбрасываем IS_PENDING флаг перед обновлением (если он был установлен)
             clearIsPendingFlag(context, uri)
@@ -560,6 +568,7 @@ object MediaStoreUtil {
             // и виден галереям. Логируем длительность окна для диагностики.
             val writeStartMs = System.currentTimeMillis()
             val written = writeDurably(context, uri, request.cacheFile, "rwt")
+            applyLastModified(context, uri, request.targetLastModifiedMs)
             LogUtil.processInfo("[Replace] Окно частичной записи (truncate→fsync): ${System.currentTimeMillis() - writeStartMs}мс")
             if (written != request.cacheFile.length()) {
                 throw IOException("Записано $written из ${request.cacheFile.length()} байт")
@@ -583,6 +592,7 @@ object MediaStoreUtil {
                 } else if (BackupRegistry.rollback(context, uri, backupFile)) {
                     LogUtil.warning(uri, "Replace", "Оригинал восстановлен из backup")
                     BackupRegistry.releaseBackup(context, backupFile)
+                    restoreOriginalLastModified(context, uri, originalMtimeMs)
                     refreshMediaStoreEntry(context, uri, request.mimeType)
                     UriUtil.invalidateUriExistsCache(uri)
                 } else {
@@ -595,6 +605,25 @@ object MediaStoreUtil {
             success -> SaveResult.Saved(uri, request.cacheFile.length())
             rollbackFailed -> SaveResult.Failed(SaveFailure.ROLLBACK_FAILED)
             else -> SaveResult.Failed(SaveFailure.OTHER)
+        }
+    }
+
+    /** mtime оригинала до перезаписи — возвращается файлу после отката (0 — неизвестен). */
+    private suspend fun originalLastModifiedMs(context: Context, request: SaveRequest): Long {
+        if (request.targetLastModifiedMs == null) return 0L
+        return try {
+            UriUtil.getFileLastModified(context, request.originalUri)
+        } catch (e: Exception) {
+            0L
+        }
+    }
+
+    private suspend fun restoreOriginalLastModified(context: Context, uri: Uri, mtimeMs: Long) {
+        if (mtimeMs <= 0L) return
+        try {
+            MediaStoreDateUtil.restoreModifiedDate(context, uri, mtimeMs)
+        } catch (e: Exception) {
+            LogUtil.warning(uri, "Replace", "Не восстановлен mtime оригинала после отката: ${e.message}")
         }
     }
 
@@ -613,9 +642,15 @@ object MediaStoreUtil {
      * Режим "rwt" используется вместо openOutputStream("wt"), который ненадёжен
      * на некоторых устройствах (Android 12+). Провал fsync — ошибка записи.
      *
+     *
      * @return количество записанных байт
      */
-    private fun writeDurably(context: Context, uri: Uri, source: File, mode: String): Long {
+    private fun writeDurably(
+        context: Context,
+        uri: Uri,
+        source: File,
+        mode: String
+    ): Long {
         val pfd = context.contentResolver.openFileDescriptor(uri, mode)
             ?: throw IOException("Не удалось открыть FileDescriptor для URI: $uri")
         return pfd.use {
@@ -629,10 +664,34 @@ object MediaStoreUtil {
     }
 
     /**
+     * Ставит файлу mtime [targetLastModifiedMs] по его пути (null — не менять).
+     * Вызывается до публикации (`IS_PENDING → 0`): скан MediaProvider берёт
+     * `datetaken`/`DATE_MODIFIED`, сопоставляя дату съёмки в EXIF с mtime файла.
+     * Недоступность пути или отказ `setLastModified` не фатальны: файл публикуется
+     * с текущим mtime.
+     */
+    private fun applyLastModified(context: Context, uri: Uri, targetLastModifiedMs: Long?) {
+        val targetMs = targetLastModifiedMs?.takeIf { it > 0L } ?: return
+        try {
+            val filePath = UriUtil.getFilePathFromUri(context, uri)
+            if (filePath == null) {
+                LogUtil.warning(uri, "Сохранение", "Нет пути файла — mtime не установлен")
+                return
+            }
+            if (!File(filePath).setLastModified(targetMs)) {
+                LogUtil.warning(uri, "Сохранение", "mtime файла не установлен ($targetMs)")
+            }
+        } catch (e: Exception) {
+            LogUtil.warning(uri, "Сохранение", "mtime файла не установлен ($targetMs): ${e.message}")
+        }
+    }
+
+    /**
      * Синхронизирует запись MediaStore с фактическим содержимым файла после
-     * перезаписи на месте (replace-режим). Запрос scan обновляет _size и
-     * DATE_MODIFIED в MediaProvider, что заставляет галереи перегенерировать
-     * миниатюры и исключает показ миниатюр, снятых из частично записанного файла.
+     * перезаписи на месте (replace-режим). Запрос scan обновляет _size, а
+     * DATE_MODIFIED переписывает из mtime файла (дата съёмки), что заставляет
+     * галереи перегенерировать миниатюры и исключает показ миниатюр, снятых
+     * из частично записанного файла.
      */
     private suspend fun refreshMediaStoreEntry(context: Context, uri: Uri, mimeType: String) =
         withContext(Dispatchers.IO) {

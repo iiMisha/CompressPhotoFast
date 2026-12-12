@@ -21,7 +21,11 @@ fun Long.secondsToMillis(): Long = this * 1000
 object MediaStoreDateUtil {
 
     /**
-     * Установить DATE_ADDED и DATE_MODIFIED при создании записи в MediaStore
+     * Установить DATE_ADDED и DATE_MODIFIED при создании записи в MediaStore.
+     *
+     * MediaProvider при вставке перезаписывает оба поля своими значениями,
+     * поэтому они задают лишь начальное состояние pending-записи. Дата съёмки
+     * сжатого файла сохраняется через mtime (см. [MediaTimestampUtil]).
      *
      * @param values ContentValues для вставки
      * @param timestampMillis Время в миллисекундах
@@ -34,11 +38,11 @@ object MediaStoreDateUtil {
     }
 
     /**
-     * Восстановить DATE_MODIFIED с многоуровневым fallback
+     * Восстановить mtime файла (DATE_MODIFIED в MediaStore следует за ним)
      *
      * Последовательность попыток:
-     * 1. DocumentFile.setLastModified() - восстановление через файловый путь
-     * 2. Warning - DATE_ADDED уже установлен, этого достаточно для работы приложения
+     * 1. File.setLastModified() через файловый путь
+     * 2. Warning - файл остаётся с текущим mtime
      *
      * Примечание: MediaStore.update() для DATE_MODIFIED не используется, т.к. на
      * Android 10+ это поле доступно только для чтения и update() всегда возвращает 0.
@@ -80,8 +84,7 @@ object MediaStoreDateUtil {
             LogUtil.error(uri, "DocumentFile / File.setLastModified()", e)
         }
 
-        // Метод 2: Логируем warning и продолжаем
-        // DATE_ADDED уже установлен при создании, это достаточно для работы приложения
+        // Метод 2: Логируем warning и продолжаем — файл остаётся с текущим mtime
         LogUtil.processWarning(
             "Не удалось восстановить DATE_MODIFIED для $uri. " +
             "DATE_ADDED установлен, приложение продолжит работу нормально."

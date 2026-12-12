@@ -86,7 +86,7 @@ class CompressImageUseCaseTest : BaseUnitTest() {
 
     private fun stubSave(result: MediaStoreUtil.SaveResult) {
         coEvery {
-            MediaStoreUtil.saveCompressedImageFromFile(any(), artifact, any(), any(), any(), any(), any(), any(), any(), any())
+            MediaStoreUtil.saveCompressedImageFromFile(any(), artifact, any(), any(), any(), any(), any(), any(), any(), any(), any())
         } returns result
     }
 
@@ -138,7 +138,7 @@ class CompressImageUseCaseTest : BaseUnitTest() {
         coVerify(exactly = 0) { ExifUtil.writeSkipMarker(any(), any(), any(), any()) }
         coVerify {
             MediaStoreUtil.saveCompressedImageFromFile(
-                any(), artifact, any(), any(), any(), any(), any(), any(), any(), true
+                any(), artifact, any(), any(), any(), any(), any(), any(), any(), true, any()
             )
         }
     }
@@ -255,7 +255,7 @@ class CompressImageUseCaseTest : BaseUnitTest() {
         useCase(uri, params)
 
         coVerify {
-            MediaStoreUtil.saveCompressedImageFromFile(any(), artifact, any(), any(), any(), any(), any(), any(), any(), true)
+            MediaStoreUtil.saveCompressedImageFromFile(any(), artifact, any(), any(), any(), any(), any(), any(), any(), true, any())
         }
     }
 }

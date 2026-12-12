@@ -10,6 +10,7 @@ import com.compressphotofast.data.FileOperationsUtil
 import com.compressphotofast.data.MediaItemSnapshot
 import com.compressphotofast.util.LogUtil
 import com.compressphotofast.data.MediaStoreUtil
+import com.compressphotofast.data.MediaTimestampUtil
 import com.compressphotofast.data.SettingsManager
 import com.compressphotofast.data.StatsTracker
 import com.compressphotofast.data.UriUtil
@@ -130,7 +131,7 @@ class CompressImageUseCase @Inject constructor(
             val mimeType = snapshot?.mimeType ?: UriUtil.getMimeType(context, imageUri)
             val isHeicSource = UriUtil.isHeicMimeType(mimeType)
             return if (isHeicSource || testResult.isEfficient()) {
-                saveCompressed(imageUri, params, exifDataWithDates, testResult, sourceSize, snapshot)
+                saveCompressed(imageUri, params, exifDataWithDates, testResult, sourceSize, snapshot, dateSourceMs)
             } else {
                 markInefficient(imageUri, testResult, sourceSize, snapshot)
             }
@@ -149,8 +150,12 @@ class CompressImageUseCase @Inject constructor(
         exifDataMemory: Map<String, Any>,
         testResult: ImageCompressionUtil.CompressionTestResult,
         sourceSize: Long,
-        snapshot: MediaItemSnapshot?
+        snapshot: MediaItemSnapshot?,
+        dateSourceMs: Long
     ): Outcome {
+        // mtime сжатого файла = дата съёмки: иначе MediaStore оставляет datetaken пустым
+        // у фото старше суток, и галерея сортирует их по дате сжатия
+        val targetLastModifiedMs = MediaTimestampUtil.targetLastModifiedMs(exifDataMemory, dateSourceMs)
         val fileName = snapshot?.displayName ?: UriUtil.getFileNameFromUri(context, imageUri)
         if (fileName.isNullOrEmpty()) {
             LogUtil.error(imageUri, "Имя файла", "Не удалось получить имя файла")
@@ -179,7 +184,8 @@ class CompressImageUseCase @Inject constructor(
             quality = params.quality,
             exifDataMemory = exifDataMemory,
             originalFileSize = sourceSize,
-            pixelsTransformed = testResult.pixelsOriented
+            pixelsTransformed = testResult.pixelsOriented,
+            targetLastModifiedMs = targetLastModifiedMs
         )
         val saved = when (saveResult) {
             is MediaStoreUtil.SaveResult.Failed -> {
