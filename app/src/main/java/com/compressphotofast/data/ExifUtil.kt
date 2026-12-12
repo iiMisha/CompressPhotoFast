@@ -1085,40 +1085,61 @@ object ExifUtil {
         val pfd = context.contentResolver.openFileDescriptor(uri, "rw")
             ?: throw IOException("Не удалось открыть дескриптор для записи дат")
         pfd.use {
-            val exif = ExifInterface(it.fileDescriptor)
-            if (checkDateAvailability(exif)) {
-                LogUtil.processInfo("Даты появились в EXIF, запись не требуется: $uri")
+            // Наличие тегов — только по сырым байтам: ExifInterface подставляет
+            // отсутствующий тег значением другого и «не замечает» неполноты
+            val present = try {
+                java.io.FileInputStream(it.fileDescriptor).use { input ->
+                    input.channel.position(0)
+                    val head = readHead(input, RAW_DATE_SCAN_BYTES)
+                    input.channel.position(0)
+                    head?.let(::rawDateTags)
+                }
+            } catch (e: Exception) {
+                null
+            } ?: throw IOException("Теги дат EXIF не разобраны")
+            val missing = DATE_TAGS.filter { it !in present }
+            if (missing.isEmpty()) {
+                LogUtil.processInfo("Все три даты уже в EXIF, запись не требуется: $uri")
                 return null
             }
             val fileLastModified = UriUtil.getFileLastModified(context, uri)
-            fullDateTags(dateSourceMs).forEach { (tag, value) -> exif.setAttribute(tag, value) }
+            // Неполный набор: недостающие теги — из имеющихся (дата съёмки в приоритке),
+            // иначе из dateSourceMs. Имеющиеся даты не переписываются.
+            val exif = ExifInterface(it.fileDescriptor)
+            val source = DATE_TAGS.firstNotNullOfOrNull { tag ->
+                exif.getAttribute(tag)?.takeIf { it.isNotBlank() }
+            }
+            val formattedDate = source ?: if (dateSourceMs > 0L) formatDateForExif(dateSourceMs) else return null
+            missing.forEach { exif.setAttribute(it, formattedDate) }
             exif.saveAttributes()
-            val formattedDate = formatDateForExif(dateSourceMs)
-            LogUtil.processInfo("Дописаны отсутствующие EXIF-даты: $formattedDate для $uri")
+            LogUtil.processInfo("Дописаны отсутствующие EXIF-даты ($missing): $formattedDate для $uri")
             return fileLastModified
         }
     }
 
     /**
-     * Дописывает отсутствующие EXIF-даты в файл под защитой durable backup
-     * ([guardedExifWrite]): все три тега (`DateTime`, `DateTimeDigitized`,
-     * `DateTimeOriginal`) — из любого источника (имя файла, маркер, mtime): файл
-     * без единой даты получает лучшую известную дату сразу как дату съёмки.
+     * Дописывает в файл недостающие из трёх тегов дат (`DateTime`, `DateTimeDigitized`,
+     * `DateTimeOriginal`) под защитой durable backup ([guardedExifWrite]).
      *
-     * Наличие дат перепроверяется на свежем `rw`-дескрипторе (под gate сжатия),
-     * не по снимку фазы скана: если даты уже появились — запись не выполняется.
+     * - дат нет ни одной — все три тега из [dateSourceMs] (имя файла, маркер, mtime):
+     *   файл получает лучшую известную дату сразу как дату съёмки;
+     * - есть хотя бы одна из трёх — недостающие теги получают значение имеющейся
+     *   (`DateTimeOriginal` → `DateTime` → `DateTimeDigitized`), [dateSourceMs] не нужен.
+     *   Неполный набор — реальная причина «сегодня» в галереях: MediaStore и галереи
+     *   читают дату съёмки только из `DateTimeOriginal`.
+     *
+     * Наличие тегов определяется по сырым байтам файла (см. [rawDateTags]).
      * После успеха mtime файла всегда восстанавливается (пиксели не менялись,
      * миниатюры обновлять не нужно), в MediaStore пишется `datetaken` = записанной
      * дате и инвалидируются оба EXIF-кэша URI.
      *
-     * @return true, если даты записаны или уже присутствуют
+     * @return true, если теги дописаны или полный набор уже был
      */
     suspend fun writeMissingDates(
         context: Context,
         uri: Uri,
         dateSourceMs: Long
     ): Boolean = withContext(Dispatchers.IO) {
-        if (dateSourceMs <= 0L) return@withContext false
         try {
             var fileLastModified = 0L
             val written = guardedExifWrite(context, uri) {
@@ -1130,7 +1151,11 @@ object ExifUtil {
 
             if (fileLastModified > 0) {
                 MediaStoreDateUtil.restoreModifiedDate(context, uri, fileLastModified)
-                MediaStoreDateUtil.setDateTaken(context, uri, dateSourceMs)
+                val takenMs = dateSourceMs.takeIf { it > 0L }
+                    ?: MediaTimestampUtil.parseDateTimeOriginal(readCaptureDateTags(context, uri))
+                if (takenMs != null) {
+                    MediaStoreDateUtil.setDateTaken(context, uri, takenMs)
+                }
             }
             OptimizedCacheUtil.invalidateExifData(uri)
             evictExifDataCache(uri)
@@ -1342,6 +1367,170 @@ object ExifUtil {
         
         LogUtil.processInfo("Даты съемки, редактирования, GPS и оцифровки отсутствуют в EXIF")
         return false
+    }
+
+    /** Три тега дат, которые дополняются до полного набора, в порядке приоритета как источника. */
+    internal val DATE_TAGS = listOf(
+        ExifInterface.TAG_DATETIME_ORIGINAL,
+        ExifInterface.TAG_DATETIME,
+        ExifInterface.TAG_DATETIME_DIGITIZED
+    )
+    private val DATE_TAG_IDS = mapOf(
+        0x132 to ExifInterface.TAG_DATETIME,
+        0x9003 to ExifInterface.TAG_DATETIME_ORIGINAL,
+        0x9004 to ExifInterface.TAG_DATETIME_DIGITIZED
+    )
+
+    /** Сколько байт с начала файла читается для сырого разбора тегов дат. */
+    private const val RAW_DATE_SCAN_BYTES = 256 * 1024
+    private const val TIFF_EXIF_IFD_POINTER = 0x8769
+
+    /**
+     * Какие из трёх тегов дат (`DateTimeOriginal`, `DateTime`, `DateTimeDigitized`)
+     * реально записаны в EXIF файла — сырой разбор IFD0 и Exif IFD.
+     *
+     * `ExifInterface.getAttribute` подставляет вместо отсутствующего тега другой
+     * (`DateTime` ← `DateTimeOriginal` ← `DateTimeDigitized`), поэтому по нему
+     * наличие не определить. MediaStore и галереи читают дату съёмки только из
+     * `DateTimeOriginal`: файл с двумя «правильными» датами без него показывается
+     * по времени изменения.
+     *
+     * @return множество имён тегов (пустое — дат нет) или null, если контейнер
+     *         или структура EXIF не разобрались
+     */
+    internal fun rawDateTags(bytes: ByteArray): Set<String>? {
+        val tiff = findTiff(bytes) ?: return null
+        return try {
+            parseTiffDateTags(tiff, 0, 0)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Какие из трёх тегов дат записаны в файле [uri] (см. [rawDateTags]); null — не прочитано. */
+    suspend fun dateTagsPresent(context: Context, uri: Uri): Set<String>? = withContext(Dispatchers.IO) {
+        try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                java.io.FileInputStream(pfd.fileDescriptor).use { input ->
+                    input.channel.position(0)
+                    val head = readHead(input, RAW_DATE_SCAN_BYTES)
+                    input.channel.position(0)
+                    head?.let(::rawDateTags)
+                }
+            }
+        } catch (e: Exception) {
+            LogUtil.warning(uri, "EXIF", "Теги дат не прочитаны: ${e.message}")
+            null
+        }
+    }
+
+    private fun readHead(input: java.io.InputStream, size: Int): ByteArray? {
+        val buffer = ByteArray(size)
+        var offset = 0
+        while (offset < size) {
+            val read = input.read(buffer, offset, size - offset)
+            if (read < 0) break
+            offset += read
+        }
+        return if (offset >= 12) buffer.copyOf(offset) else null
+    }
+
+    /** TIFF-блок EXIF из JPEG (APP1), PNG (eXIf) или WebP (EXIF); null — не найден. */
+    private fun findTiff(bytes: ByteArray): ByteArray? {
+        return when {
+            bytes.size > 4 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() -> {
+                var pos = 2
+                var result: ByteArray? = null
+                while (pos + 4 < bytes.size) {
+                    if (bytes[pos] != 0xFF.toByte()) break
+                    val marker = bytes[pos + 1].toInt() and 0xFF
+                    if (marker == 0xDA || marker == 0xD9) break
+                    if (marker == 0x00 || marker == 0x01 || marker == 0xD8 || marker in 0xD0..0xD7) {
+                        pos += 2
+                        continue
+                    }
+                    val length = ((bytes[pos + 2].toInt() and 0xFF) shl 8) or (bytes[pos + 3].toInt() and 0xFF)
+                    val start = pos + 4
+                    val end = start + length - 2
+                    if (length < 2 || end > bytes.size) break
+                    if (marker == 0xE1 && bytes.size > start + 6 && bytes[start] == 'E'.code.toByte() &&
+                        bytes[start + 1] == 'x'.code.toByte() && bytes[start + 2] == 'i'.code.toByte() &&
+                        bytes[start + 3] == 'f'.code.toByte() && bytes[start + 4] == 0.toByte()
+                    ) {
+                        result = bytes.copyOfRange(start + 6, end)
+                        break
+                    }
+                    pos += 2 + length
+                }
+                result
+            }
+            bytes.size > 12 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() -> {
+                var pos = 8
+                var result: ByteArray? = null
+                while (pos + 8 < bytes.size) {
+                    val length = u32(bytes, pos, bigEndian = true)
+                    val type = bytes[pos + 4]
+                    val isExif = type == 'e'.code.toByte() && bytes[pos + 5] == 'X'.code.toByte() &&
+                        bytes[pos + 6] == 'I'.code.toByte() && bytes[pos + 7] == 'f'.code.toByte()
+                    val start = pos + 8
+                    if (start + length > bytes.size) break
+                    if (isExif) {
+                        result = bytes.copyOfRange(start, start + length)
+                        break
+                    }
+                    if (type == 'I'.code.toByte()) break // IDAT/IEND — eXIf дальше не встречается
+                    pos = start + length + (length and 1)
+                }
+                result
+            }
+            bytes.size > 12 && bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+                bytes[8] == 'E'.code.toByte() && bytes[9] == 'X'.code.toByte() &&
+                bytes[10] == 'I'.code.toByte() && bytes[11] == 'F'.code.toByte() -> {
+                val start = 12
+                val length = u32(bytes, 4, bigEndian = false).coerceAtMost((bytes.size - start).toLong()).toInt()
+                val hasPrefix = length > 6 && bytes[start] == 'E'.code.toByte() &&
+                    bytes[start + 1] == 'x'.code.toByte() && bytes[start + 2] == 'i'.code.toByte() &&
+                    bytes[start + 3] == 'f'.code.toByte() && bytes[start + 4] == 0.toByte() && bytes[start + 5] == 0.toByte()
+                bytes.copyOfRange(start + if (hasPrefix) 6 else 0, start + length)
+            }
+            else -> null
+        }
+    }
+
+    /** Имена тегов дат из IFD и вложенного Exif IFD; смещения — от начала TIFF-блока. */
+    private fun parseTiffDateTags(tiff: ByteArray, ifdOffset: Int, depth: Int): Set<String> {
+        if (ifdOffset + 6 > tiff.size) throw IOException("IFD за границами EXIF")
+        val little = tiff[0] == 'I'.code.toByte() && tiff[1] == 'I'.code.toByte()
+        if (!(little || (tiff[0] == 'M'.code.toByte() && tiff[1] == 'M'.code.toByte()))) {
+            throw IOException("не TIFF")
+        }
+        val count = u16(tiff, ifdOffset, little)
+        var subIfd = -1
+        val found = mutableSetOf<String>()
+        for (i in 0 until count) {
+            val entry = ifdOffset + 2 + i * 12
+            if (entry + 12 > tiff.size) break
+            val tag = u16(tiff, entry, little)
+            DATE_TAG_IDS[tag]?.let(found::add)
+            if (tag == TIFF_EXIF_IFD_POINTER && depth == 0) subIfd = u32(tiff, entry + 8, little).toInt()
+        }
+        if (subIfd in 0 until tiff.size) found += parseTiffDateTags(tiff, subIfd, depth + 1)
+        return found
+    }
+
+    private fun u16(bytes: ByteArray, offset: Int, little: Boolean): Int {
+        val a = bytes[offset].toInt() and 0xFF
+        val b = bytes[offset + 1].toInt() and 0xFF
+        return if (little) a or (b shl 8) else (a shl 8) or b
+    }
+
+    private fun u32(bytes: ByteArray, offset: Int, bigEndian: Boolean): Long {
+        fun part(i: Int) = (bytes[offset + i].toLong() and 0xFF)
+        return if (bigEndian) {
+            (part(0) shl 24) or (part(1) shl 16) or (part(2) shl 8) or part(3)
+        } else {
+            (part(3) shl 24) or (part(2) shl 16) or (part(1) shl 8) or part(0)
+        }
     }
     
     /**

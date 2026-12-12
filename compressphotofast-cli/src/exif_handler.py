@@ -435,15 +435,35 @@ class ExifHandler:
         exif_dict.setdefault("Exif", {})[piexif.ExifIFD.DateTimeDigitized] = date_str
         exif_dict.setdefault("Exif", {})[piexif.ExifIFD.DateTimeOriginal] = date_str
 
+    THREE_DATE_TAGS = (
+        ("Exif", jm.T_DATETIME_ORIGINAL),
+        ("0th", jm.T_DATETIME),
+        ("Exif", jm.T_DATETIME_DIGITIZED),
+    )
+
     @staticmethod
     def _date_changes(tiff: Optional[bytes], date_str: str) -> Dict[str, Dict[int, tuple]]:
-        """Изменения дат для build_exif; пусто, если какая-либо дата уже есть."""
-        if jm.has_any_date(tiff):
+        """Изменения дат для build_exif; пусто, если все три тега уже есть.
+
+        Есть часть из трёх тегов — недостающие получают значение имеющейся
+        (DateTimeOriginal → DateTime → DateTimeDigitized), date_str не нужен:
+        MediaStore и галереи читают дату съёмки только из DateTimeOriginal
+        (как Android ExifUtil.writeMissingDates).
+        """
+        present = [t for t in ExifHandler.THREE_DATE_TAGS if tiff and jm.tiff_ascii(tiff, t[0], t[1]) is not None]
+        if len(present) == len(ExifHandler.THREE_DATE_TAGS):
             return {}
+        if present:
+            date_str = jm.tiff_ascii(tiff, present[0][0], present[0][1])
+        values = (
+            ("0th", jm.T_DATETIME, date_str),
+            ("Exif", jm.T_DATETIME_DIGITIZED, date_str),
+            ("Exif", jm.T_DATETIME_ORIGINAL, date_str),
+        )
         changes: Dict[str, Dict[int, tuple]] = {"0th": {}, "Exif": {}}
-        changes["0th"][jm.T_DATETIME] = jm.ascii_value(date_str)
-        changes["Exif"][jm.T_DATETIME_DIGITIZED] = jm.ascii_value(date_str)
-        changes["Exif"][jm.T_DATETIME_ORIGINAL] = jm.ascii_value(date_str)
+        for ifd, tag, value in values:
+            if (ifd, tag) not in present:
+                changes[ifd][tag] = jm.ascii_value(value)
         return changes
 
     # ----------------------------------------------------------- запись
@@ -580,13 +600,13 @@ class ExifHandler:
             def render(marker_size: int) -> bytes:
                 marker = ExifHandler._build_marker(quality, timestamp, marker_size, marker_orig_size)
                 changes: Dict[str, Dict[int, tuple]] = {"0th": {}, "Exif": {}}
-                if not jm.has_any_date(tiff):
-                    if date_source_ms is not None:
-                        date_str = datetime.fromtimestamp(
-                            date_source_ms / 1000).strftime("%Y:%m:%d %H:%M:%S")
-                        changes["0th"][jm.T_DATETIME] = jm.ascii_value(date_str)
-                        changes["Exif"][jm.T_DATETIME_DIGITIZED] = jm.ascii_value(date_str)
-                        changes["Exif"][jm.T_DATETIME_ORIGINAL] = jm.ascii_value(date_str)
+                date_changes = ExifHandler._date_changes(
+                    tiff,
+                    datetime.fromtimestamp(date_source_ms / 1000).strftime("%Y:%m:%d %H:%M:%S")
+                    if date_source_ms is not None else "",
+                )
+                for ifd, tags in date_changes.items():
+                    changes[ifd].update(tags)
                 changes["Exif"][jm.T_USERCOMMENT] = jm.undefined_value(marker.encode("utf-8"))
                 return ExifHandler._render_with_tiff(data, tiff, changes)
 

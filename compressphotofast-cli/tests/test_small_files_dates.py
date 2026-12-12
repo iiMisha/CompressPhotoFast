@@ -99,7 +99,7 @@ def test_backfill_png_без_дат():
         os.remove(path)
 
 
-def test_backfill_с_датами_noop_байты_не_меняются():
+def test_backfill_с_неполными_датами_достраивает_теги():
     path = _make_small_jpeg(_mkstemp_closed(".jpg"))
     try:
         exif_dict = {"0th": {}, "Exif": {}}
@@ -112,7 +112,7 @@ def test_backfill_с_датами_noop_байты_не_меняются():
 
         assert ExifHandler.backfill_missing_dates(path) is True
 
-        assert open(path, "rb").read() == before
+        assert open(path, "rb").read() != before  # неполный набор достроен
         assert os.path.getmtime(path) == mtime
         dt, _ = _dates_of(path)
         assert dt == "2019:02:03 04:05:06"

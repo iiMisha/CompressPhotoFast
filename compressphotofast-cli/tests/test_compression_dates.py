@@ -149,7 +149,7 @@ def test_jpeg_с_существующими_датами_даты_не_заме�
         assert result.success, result.message
         dt, dd, _ = _dates_of(out)
         assert dt == "2020:01:02 03:04:05"
-        assert dd is None
+        assert dd == dt  # неполный набор достроен из имеющейся даты
     finally:
         for p in (src, out):
             if os.path.exists(p):

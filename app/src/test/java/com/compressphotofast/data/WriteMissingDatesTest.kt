@@ -66,6 +66,7 @@ class WriteMissingDatesTest : BaseUnitTest() {
             val path = File(secondArg<Uri>().path!!).absolutePath
             val dateSourceMs = args[2] as Long
             val exif = ExifInterface(path)
+            if (dateSourceMs <= 0L) return@answers null
             if (listOfNotNull(
                     exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL),
                     exif.getAttribute(ExifInterface.TAG_DATETIME),
@@ -176,9 +177,39 @@ class WriteMissingDatesTest : BaseUnitTest() {
     }
 
     @Test
-    fun `нулевое время источника - отказ без записи`() = runTest {
-        assertFalse(ExifUtil.writeMissingDates(context, targetUri, 0L))
-        verify(exactly = 0) { BackupRegistry.createBackup(any(), any(), any()) }
+    fun `нет дат и нет источника - теги не пишутся, mtime не трогается`() = runTest {
+        assertTrue(ExifUtil.writeMissingDates(context, targetUri, 0L))
+
+        assertNull(readExif().getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
+        coVerify(exactly = 0) { MediaStoreDateUtil.restoreModifiedDate(any(), any(), any()) }
+        verify(exactly = 0) { MediaStoreDateUtil.setDateTaken(any(), any(), any()) }
+    }
+
+    @Test
+    fun `rawDateTags видит реальные теги, а не подстановку ExifInterface`() {
+        stripDates()
+        assertEquals(emptySet<String>(), ExifUtil.rawDateTags(target.readBytes()))
+
+        // Только DateTimeDigitized и DateTime: даты верные, DateTimeOriginal нет
+        ExifInterface(target.absolutePath).apply {
+            setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, "2020:01:02 03:04:05")
+            setAttribute(ExifInterface.TAG_DATETIME, "2020:01:03 03:04:05")
+            saveAttributes()
+        }
+        assertEquals(
+            setOf(ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_DIGITIZED),
+            ExifUtil.rawDateTags(target.readBytes())
+        )
+        // ExifInterface при этом «видит» DateTimeOriginal — подстановка
+        assertNotNull(ExifInterface(target.absolutePath).getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
+
+        ExifInterface(target.absolutePath).apply {
+            setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, "2019:12:31 23:59:59")
+            saveAttributes()
+        }
+        assertEquals(ExifUtil.DATE_TAGS.toSet(), ExifUtil.rawDateTags(target.readBytes()))
+
+        assertNull(ExifUtil.rawDateTags(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)))
     }
 
     @Test

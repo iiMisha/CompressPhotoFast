@@ -102,7 +102,7 @@ def test_маркер_с_source_exif_без_дат_добавляет_даты()
         os.remove(path)
 
 
-def test_при_наличии_datetime_original_даты_не_подставляются():
+def test_при_наличии_datetime_original_недостающие_теги_заполняются_им():
     path = _make_jpeg_without_dates()
     try:
         original_date = b"2020:01:02 03:04:05"
@@ -113,13 +113,13 @@ def test_при_наличии_datetime_original_даты_не_подставл�
 
         exif_dict = piexif.load(path)
         assert exif_dict["Exif"][piexif.ExifIFD.DateTimeOriginal] == original_date
-        assert piexif.ImageIFD.DateTime not in exif_dict["0th"]
-        assert piexif.ExifIFD.DateTimeDigitized not in exif_dict["Exif"]
+        assert exif_dict["0th"][piexif.ImageIFD.DateTime] == original_date
+        assert exif_dict["Exif"][piexif.ExifIFD.DateTimeDigitized] == original_date
     finally:
         os.remove(path)
 
 
-def test_при_наличии_datetime_в_0th_даты_не_подставляются():
+def test_при_наличии_datetime_в_0th_недостающие_теги_заполняются_им():
     path = _make_jpeg_without_dates()
     try:
         existing = b"2019:05:06 07:08:09"
@@ -130,7 +130,8 @@ def test_при_наличии_datetime_в_0th_даты_не_подставля�
 
         exif_dict = piexif.load(path)
         assert exif_dict["0th"][piexif.ImageIFD.DateTime] == existing
-        assert piexif.ExifIFD.DateTimeDigitized not in exif_dict["Exif"]
+        assert exif_dict["Exif"][piexif.ExifIFD.DateTimeOriginal] == existing
+        assert exif_dict["Exif"][piexif.ExifIFD.DateTimeDigitized] == existing
     finally:
         os.remove(path)
 

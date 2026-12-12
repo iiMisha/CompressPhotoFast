@@ -357,3 +357,27 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def test_неполный_набор_дат_достраивается_из_имеющихся():
+    """Дата оцифровки и редактирования верные, DateTimeOriginal нет."""
+    tmpdir, path = _make_jpeg_without_dates("photo.jpg")
+    try:
+        exif_dict = piexif.load(path)
+        exif_dict.setdefault("0th", {})[piexif.ImageIFD.DateTime] = b"2018:05:06 07:08:09"
+        exif_dict.setdefault("Exif", {})[piexif.ExifIFD.DateTimeDigitized] = b"2018:05:06 07:08:09"
+        piexif.insert(piexif.dump(exif_dict), path)
+        mtime = _set_mtime(path, 1700000000)
+
+        fi, status, source, date_str, error = process_single_file_date_fix(_file_info(path), False)
+
+        assert status == "fixed", (status, error)
+        assert source == "existing"
+        assert date_str == "2018:05:06 07:08:09"
+        result = piexif.load(path)
+        assert result["0th"][piexif.ImageIFD.DateTime] == b"2018:05:06 07:08:09"
+        assert result["Exif"][piexif.ExifIFD.DateTimeDigitized] == b"2018:05:06 07:08:09"
+        assert result["Exif"][piexif.ExifIFD.DateTimeOriginal] == b"2018:05:06 07:08:09"
+        assert os.path.getmtime(path) == mtime
+    finally:
+        _cleanup(tmpdir)

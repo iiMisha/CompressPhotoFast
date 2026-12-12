@@ -130,19 +130,27 @@ def process_single_file_date_fix(
 
         # None — легитимный случай «нет EXIF» (PNG без eXIf-чанка, JPEG без EXIF)
         exif_dict = ExifHandler.read_exif_data(path)
-        if ExifHandler._has_any_date(exif_dict):
+        # Есть часть из трёх тегов — недостающие из имеющихся дат (как Android
+        # ExifDateFixUseCase); всех трёх нет — цепочка источников
+        present = [t for t in ExifHandler.THREE_DATE_TAGS if t[1] in (exif_dict or {}).get(t[0], {})]
+        if len(present) == len(ExifHandler.THREE_DATE_TAGS):
             return (file_info, "already_ok", "", "", "")
-
-        # Цепочка общая с дописыванием дат при сжатии
-        # (ExifHandler.missing_date_source)
-        date_ms, source, _ = ExifHandler.missing_date_source(
-            file_info.name, path, int(file_info.mtime * 1000) if file_info.mtime > 0 else None
-        )
+        if present:
+            date_ms, source = 0, "existing"
+        elif ExifHandler._has_any_date(exif_dict):
+            return (file_info, "already_ok", "", "", "")
+        else:
+            date_ms, source, _ = ExifHandler.missing_date_source(
+                file_info.name, path, int(file_info.mtime * 1000) if file_info.mtime > 0 else None
+            )
 
         if date_ms is None:
             return (file_info, "no_source", "", "", "")
 
-        date_str = datetime.fromtimestamp(date_ms / 1000).strftime("%Y:%m:%d %H:%M:%S")
+        if present:
+            date_str = exif_dict[present[0][0]][present[0][1]].rstrip(b"\x00").decode("ascii")
+        else:
+            date_str = datetime.fromtimestamp(date_ms / 1000).strftime("%Y:%m:%d %H:%M:%S")
 
         if not dry_run:
             ok = ExifHandler.write_missing_dates(path, date_ms)

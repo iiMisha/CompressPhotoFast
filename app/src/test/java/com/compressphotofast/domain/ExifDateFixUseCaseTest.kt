@@ -72,6 +72,9 @@ class ExifDateFixUseCaseTest {
         coEvery { ExifUtil.getExifInterface(context, uri1) } returns exif
         coEvery { ExifUtil.getExifInterface(context, uri2) } returns exif
         coEvery { ExifUtil.hasAnyDate(any()) } returns false
+        // по умолчанию тегов дат нет вовсе
+        coEvery { ExifUtil.dateTagsPresent(context, uri1) } returns emptySet()
+        coEvery { ExifUtil.dateTagsPresent(context, uri2) } returns emptySet()
         coEvery { ExifUtil.writeMissingDates(context, uri1, any()) } returns true
     }
 
@@ -137,6 +140,32 @@ class ExifDateFixUseCaseTest {
         coVerify(exactly = 1) {
             ExifUtil.writeMissingDates(context, uri2, 1_700_000_123_456L)
         }
+    }
+
+    @Test
+    fun `неполный набор дат - недостающие теги из имеющихся, без источника из имени или mtime`() = runTest {
+        // Только DateTimeOriginal: галерея не видела дату, mtime файла — «сегодня»
+        coEvery { ExifUtil.dateTagsPresent(context, uri2) } returns
+            setOf(ExifInterface.TAG_DATETIME_ORIGINAL)
+        coEvery { ExifUtil.writeMissingDates(context, uri2, 0L) } returns true
+
+        val useCase = ExifDateFixUseCase(CompressionExecutionGate())
+        val outcome = useCase.fixAll(context)
+
+        assertEquals(2, outcome.fixed)
+        assertEquals(0, outcome.noSource)
+        coVerify(exactly = 1) { ExifUtil.writeMissingDates(context, uri2, 0L) }
+    }
+
+    @Test
+    fun `все три даты на месте - файл пропущен без записи`() = runTest {
+        coEvery { ExifUtil.dateTagsPresent(context, uri1) } returns ExifUtil.DATE_TAGS.toSet()
+
+        val useCase = ExifDateFixUseCase(CompressionExecutionGate())
+        val outcome = useCase.fixAll(context)
+
+        assertEquals(1, outcome.fixed)
+        coVerify(exactly = 0) { ExifUtil.writeMissingDates(context, uri1, any()) }
     }
 
     @Test

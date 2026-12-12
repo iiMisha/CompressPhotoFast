@@ -241,12 +241,14 @@ class ImageCompressor:
         ставить ли DateTimeOriginal) из ExifHandler.missing_date_source.
         """
         changes: Dict[str, Dict[int, tuple]] = {"0th": {}, "Exif": {}}
-        if date_source[0] is not None and not jm.has_any_date(source_tiff):
-            date_str = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(date_source[0] / 1000))
-            changes["0th"][jm.T_DATETIME] = jm.ascii_value(date_str)
-            changes["Exif"][jm.T_DATETIME_DIGITIZED] = jm.ascii_value(date_str)
-            if date_source[1]:
-                changes["Exif"][jm.T_DATETIME_ORIGINAL] = jm.ascii_value(date_str)
+        # Неполный набор тегов достраивается из имеющихся дат, пустой — из date_source
+        date_changes = ExifHandler._date_changes(
+            source_tiff,
+            time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(date_source[0] / 1000))
+            if date_source[0] is not None else "",
+        )
+        for ifd, tags in date_changes.items():
+            changes[ifd].update(tags)
         if marker is not None:
             changes["Exif"][jm.T_USERCOMMENT] = jm.undefined_value(
                 marker["text"].encode("utf-8")

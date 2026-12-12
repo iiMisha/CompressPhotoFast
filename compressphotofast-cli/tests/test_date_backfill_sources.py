@@ -100,7 +100,7 @@ def test_existing_dates_never_touched(tmp_path):
 
     assert result.success, result.message
     assert _dates(src)[:1] == (b"2001:02:03 04:05:06",)
-    assert _dates(result.saved_path) == _dates(src)
+    assert _dates(result.saved_path) == (b"2001:02:03 04:05:06",) * 3
 
 
 def test_missing_date_source_priority(tmp_path):
