@@ -189,3 +189,8 @@ venv-win/
 # Локальные планы агентов и служебные отчёты
 .zcode/
 cleanup_manifest_*.csv
+
+# Отчёты аудитов фото в корне (локальные)
+reports/
+# Разовый инструмент выравнивания mtime по adb (не завершён)
+tools/fix_mtime_from_exif.py
