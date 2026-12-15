@@ -13,6 +13,7 @@ import com.compressphotofast.data.ImageIntegrityUtil
 import com.compressphotofast.data.MediaStoreDateUtil
 import com.compressphotofast.data.UriUtil
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockkObject
 import io.mockk.unmockkAll

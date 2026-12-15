@@ -1468,7 +1468,7 @@ object ExifUtil {
                 var pos = 8
                 var result: ByteArray? = null
                 while (pos + 8 < bytes.size) {
-                    val length = u32(bytes, pos, bigEndian = true)
+                    val length = u32(bytes, pos, bigEndian = true).toInt()
                     val type = bytes[pos + 4]
                     val isExif = type == 'e'.code.toByte() && bytes[pos + 5] == 'X'.code.toByte() &&
                         bytes[pos + 6] == 'I'.code.toByte() && bytes[pos + 7] == 'f'.code.toByte()
