@@ -1544,7 +1544,8 @@ object ExifUtil {
     }
     
     /**
-     * Добавляет даты оцифровки и редактирования из метаданных файла, если все даты в EXIF отсутствуют
+     * Добавляет все три тега дат (оцифровки, редактирования, съёмки) из метаданных файла,
+     * если все даты в EXIF отсутствуют
      * @param context Контекст приложения
      * @param uri URI изображения
      * @param exif Объект ExifInterface
@@ -1572,11 +1573,12 @@ object ExifUtil {
             if (fileModificationDate > 0) {
                 val formattedDate = formatDateForExif(fileModificationDate)
                 
-                // Добавляем даты оцифровки и редактирования в карту EXIF данных
+                // Все три тега дат: MediaStore и галереи читают дату съёмки только из DateTimeOriginal
                 exifData[ExifInterface.TAG_DATETIME_DIGITIZED] = formattedDate
                 exifData[ExifInterface.TAG_DATETIME] = formattedDate
+                exifData[ExifInterface.TAG_DATETIME_ORIGINAL] = formattedDate
                 
-                LogUtil.processInfo("Добавлены даты из метаданных файла: оцифровки и редактирования = $formattedDate (исходная метка: ${Date(fileModificationDate)})")
+                LogUtil.processInfo("Добавлены даты из метаданных файла: оцифровки, редактирования и съёмки = $formattedDate (исходная метка: ${Date(fileModificationDate)})")
             } else {
                 LogUtil.processWarning("Не удалось получить дату модификации файла для URI: $uri")
             }
